@@ -34,20 +34,8 @@ import {
   getBogotaDateString,
   getBogotaWeekDates,
 } from './data/store';
-import {
-  initAuth,
-  googleSignIn,
-  logout,
-  clearAccessToken,
-} from './services/googleAuth';
-import {
-  createGoogleCalendarEvent,
-  exportReportToGoogleSheets,
-  extractSpreadsheetId,
-  fetchSpreadsheetMetadata,
-  fetchSheetRows,
-  GoogleAuthExpiredError,
-} from './services/googleWorkspace';
+import { api } from './services/api';
+import { extractSpreadsheetId } from './services/googleWorkspace';
 
 interface ToastMessage {
   type: 'success' | 'error' | 'info';
@@ -171,13 +159,19 @@ export default function App() {
     syncGoogleCalendar,
     setCalendarConnectedState,
     saveSettings,
+    setSessionUser,
+    refreshFromServer,
+    importCatalogFile,
   } = store;
 
   // Auth State
   const [authReady, setAuthReady] = useState(false);
-  const [accessToken, setAccessToken] = useState<string | null>(null);
   const [isLoggingIn, setIsLoggingIn] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [catalogImporting, setCatalogImporting] = useState(false);
+  const [calendarPicks, setCalendarPicks] = useState<
+    Record<string, { projectId: string; taskId: string }>
+  >({});
 
   // UI State
   const [activeTab, setActiveTab] = useState<
@@ -306,75 +300,60 @@ export default function App() {
     return () => clearTimeout(t);
   }, [toast]);
 
-  // Initialize Firebase Google Auth listener
   useEffect(() => {
-    const unsubscribe = initAuth(async (fbUser, token) => {
-      if (fbUser) {
-        const res = upsertAuthenticatedUser(fbUser);
-        if (!res.allowed) {
-          setAuthError(
-            res.error || 'Tu cuenta no tiene acceso autorizado a este espacio.'
-          );
-          clearAuthenticatedUser();
-          await logout();
-        } else {
-          setAuthError(null);
-          setAccessToken(token);
+  const params = new URLSearchParams(window.location.search);
+  const authErr = params.get('auth_error');
+  if (authErr) {
+    setAuthError('No se pudo completar el inicio de sesión con Google.');
+    window.history.replaceState({}, '', window.location.pathname);
+  }
+  }, []);
+
+  useEffect(() => {
+    (async () => {
+      try {
+        const { user } = await api.me();
+        if (user) {
+          await setSessionUser(user);
         }
-      } else if (localStorage.getItem('tt_demo_mode') === 'true') {
-        setAccessToken(null);
-      } else {
-        setAccessToken(null);
+      } catch {
         clearAuthenticatedUser();
+      } finally {
+        setAuthReady(true);
       }
-      setAuthReady(true);
-    });
+    })();
+  }, [setSessionUser, clearAuthenticatedUser]);
 
-    return () => unsubscribe();
-  }, [upsertAuthenticatedUser, clearAuthenticatedUser]);
+  const handleGoogleSignIn = () => {
+    setIsLoggingIn(true);
+    window.location.href = '/api/auth/google';
+  };
 
-  // Sign in / Reconnect Google handler
-  const handleGoogleSignIn = async () => {
+  const handleDevLogin = async (email: string) => {
     setIsLoggingIn(true);
     setAuthError(null);
     try {
-      const result = await googleSignIn();
-      const res = upsertAuthenticatedUser(result.user);
-      if (!res.allowed) {
-        setAuthError(
-          res.error || 'Tu cuenta no pertenece al dominio autorizado.'
-        );
-        clearAuthenticatedUser();
-        await logout();
-        return;
+      const res = await api.devLogin(email);
+      if (res.user) {
+        await setSessionUser(res.user);
+        showToast('success', `Sesión local: ${res.user.name}`);
       }
-      setAccessToken(result.accessToken);
-      showToast(
-        'success',
-        `Bienvenido, ${res.user?.name}. Cuenta de Google conectada.`
-      );
     } catch (err: unknown) {
-      const msg =
-        err instanceof Error
-          ? err.message
-          : 'No se pudo completar el inicio de sesión con Google.';
+      const msg = err instanceof Error ? err.message : 'Dev login falló';
       setAuthError(msg);
-      showToast('error', msg);
     } finally {
       setIsLoggingIn(false);
     }
   };
 
   const handleLogout = async () => {
-    await logout();
-    setAccessToken(null);
+    await api.logout();
     clearAuthenticatedUser();
     setActiveTab('week');
   };
 
-  // Automatic daily Google Calendar sync when token is available
   useEffect(() => {
-    if (!activeUser || !accessToken || !isCalendarConnected) return;
+    if (!activeUser || !isCalendarConnected) return;
 
     const shouldAutoSync = () => {
       if (!lastCalendarSync) return true;
@@ -384,15 +363,9 @@ export default function App() {
 
     if (shouldAutoSync()) {
       setIsSyncing(true);
-      syncGoogleCalendar(accessToken).then((res) => {
-        setIsSyncing(false);
-        if (res.authExpired) {
-          clearAccessToken();
-          setAccessToken(null);
-        }
-      });
+      syncGoogleCalendar().then(() => setIsSyncing(false));
     }
-  }, [activeUser, accessToken, isCalendarConnected, lastCalendarSync, syncGoogleCalendar]);
+  }, [activeUser, isCalendarConnected, lastCalendarSync, syncGoogleCalendar]);
 
   // Update timer elapsed seconds ticker
   useEffect(() => {
@@ -552,12 +525,12 @@ export default function App() {
     ? projects.find((p) => p.id === runningTask.projectId)
     : null;
 
-  const handleStopTimerSubmit = (e: React.FormEvent) => {
+  const handleStopTimerSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const result = stopTimer(true, timerNote);
-    if (result && 'error' in result) {
+    const result = await stopTimer(true, timerNote);
+    if (result && 'error' in result && result.error) {
       showToast('error', result.error);
-    } else if (result) {
+    } else if (result && !('error' in result)) {
       showToast('success', 'Tiempo guardado en tu historial.');
     }
     setTimerNote('');
@@ -608,7 +581,7 @@ export default function App() {
     setShowManualEntryModal(true);
   };
 
-  const handleManualEntrySubmit = (e: React.FormEvent) => {
+  const handleManualEntrySubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setFormError('');
     setFormSuccess('');
@@ -642,7 +615,7 @@ export default function App() {
     };
 
     if (editingEntry) {
-      const res = updateTimeEntry(editingEntry.id, entryData);
+      const res = await updateTimeEntry(editingEntry.id, entryData);
       if (res.success) {
         setFormSuccess('Registro actualizado.');
         showToast('success', 'Registro actualizado correctamente.');
@@ -651,7 +624,7 @@ export default function App() {
         setFormError(res.error || 'Ocurrió un error al actualizar el registro.');
       }
     } else {
-      const res = addTimeEntry(entryData);
+      const res = await addTimeEntry(entryData);
       if (res.success) {
         setFormSuccess('Registro guardado.');
         showToast('success', 'Tiempo registrado correctamente.');
@@ -662,7 +635,7 @@ export default function App() {
     }
   };
 
-  const handleProjectSubmit = (e: React.FormEvent) => {
+  const handleProjectSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!projName.trim() || !projClient.trim()) {
       showToast('error', 'Completa el nombre del proyecto y del cliente.');
@@ -670,14 +643,14 @@ export default function App() {
     }
 
     if (editingProject) {
-      updateProject(editingProject.id, {
+      await updateProject(editingProject.id, {
         name: projName.trim(),
         client: projClient.trim(),
         color: projColor,
       });
       showToast('success', 'Proyecto actualizado.');
     } else {
-      addProject({
+      await addProject({
         name: projName.trim(),
         client: projClient.trim(),
         color: projColor,
@@ -692,7 +665,7 @@ export default function App() {
     setShowProjectModal(false);
   };
 
-  const handleTaskSubmit = (e: React.FormEvent) => {
+  const handleTaskSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!taskName.trim() || !taskProj || !taskAssigned) {
       showToast('error', 'Completa nombre, proyecto y colaborador asignado.');
@@ -710,10 +683,10 @@ export default function App() {
     };
 
     if (editingTask) {
-      updateTask(editingTask.id, taskData);
+      await updateTask(editingTask.id, taskData);
       showToast('success', 'Tarea actualizada.');
     } else {
-      addTask(taskData);
+      await addTask(taskData);
       showToast('success', 'Tarea asignada.');
 
       // If Admin requested creating a Google Calendar event, prompt explicit user confirmation before mutating Google Calendar
@@ -735,23 +708,8 @@ export default function App() {
           confirmLabel: 'Crear evento en Calendar',
           variant: 'primary',
           onConfirm: async () => {
-            let token = accessToken;
-            if (!token) {
-              try {
-                const signInRes = await googleSignIn();
-                token = signInRes.accessToken;
-                setAccessToken(token);
-              } catch {
-                showToast(
-                  'error',
-                  'Debes autorizar Google para crear eventos en el calendario.'
-                );
-                return;
-              }
-            }
-
             try {
-              await createGoogleCalendarEvent(token, {
+              await api.createCalendarEvent({
                 summary,
                 description: capturedDesc,
                 date: capturedDate,
@@ -760,12 +718,8 @@ export default function App() {
                 attendeeEmail: capturedEmail,
               });
               showToast('success', 'Evento creado en Google Calendar.');
-              await syncGoogleCalendar(token);
+              await syncGoogleCalendar();
             } catch (err: unknown) {
-              if (err instanceof GoogleAuthExpiredError) {
-                clearAccessToken();
-                setAccessToken(null);
-              }
               showToast(
                 'error',
                 err instanceof Error
@@ -792,34 +746,12 @@ export default function App() {
 
   // Real Google Calendar Sync Handler
   const handleSyncNow = async () => {
-    let token = accessToken;
-    if (!token) {
-      try {
-        setIsLoggingIn(true);
-        const res = await googleSignIn();
-        token = res.accessToken;
-        setAccessToken(token);
-      } catch (err: unknown) {
-        showToast(
-          'error',
-          err instanceof Error
-            ? err.message
-            : 'No se pudo conectar con Google Calendar.'
-        );
-        return;
-      } finally {
-        setIsLoggingIn(false);
-      }
-    }
-
     setIsSyncing(true);
-    const syncRes = await syncGoogleCalendar(token);
+    const syncRes = await syncGoogleCalendar();
     setIsSyncing(false);
 
     if (syncRes.authExpired) {
-      clearAccessToken();
-      setAccessToken(null);
-      showToast('error', syncRes.error || 'La sesión de Google expiró.');
+      showToast('error', syncRes.error || 'Reinicia sesión con Google.');
       return;
     }
 
@@ -828,12 +760,9 @@ export default function App() {
       return;
     }
 
-    const extractedCount = syncRes.extractedTasks ?? 0;
     showToast(
       'success',
-      extractedCount > 0
-        ? `Calendario sincronizado (${syncRes.count ?? 0} eventos y ${extractedCount} tarea(s) extraída(s)).`
-        : `Calendario sincronizado (${syncRes.count ?? 0} eventos encontrados).`
+      `Calendario sincronizado (${syncRes.count ?? 0} eventos encontrados).`
     );
   };
 
@@ -994,47 +923,23 @@ export default function App() {
       return;
     }
 
-    let token = accessToken;
-    if (!token) {
-      try {
-        setIsLoggingIn(true);
-        const signInRes = await googleSignIn();
-        token = signInRes.accessToken;
-        setAccessToken(token);
-      } catch {
-        setSheetsError(
-          'Debes conectar tu cuenta de Google para leer la hoja de cálculo.'
-        );
-        return;
-      } finally {
-        setIsLoggingIn(false);
-      }
-    }
-
     setSheetsLoading(true);
     setSheetsError(null);
 
     try {
-      let meta = sheetsMetadata;
-      if (!meta || meta.spreadsheetId !== spreadsheetId || !overrideTab) {
-        const fetchedMeta = await fetchSpreadsheetMetadata(token, spreadsheetId);
-        meta = {
-          spreadsheetId,
-          title: fetchedMeta.title,
-          sheetTitles: fetchedMeta.sheetTitles,
-        };
-        setSheetsMetadata(meta);
-      }
-
-      const tabToRead = overrideTab || meta.sheetTitles[0];
-      if (!tabToRead) {
-        setSheetsError('La hoja de cálculo no contiene pestañas legibles.');
-        return;
-      }
+      const preview = await api.sheetsPreview(spreadsheetId, overrideTab);
+      const meta = {
+        spreadsheetId,
+        title: preview.title,
+        sheetTitles: preview.sheetTitles,
+      };
+      setSheetsMetadata(meta);
+      const tabToRead = preview.sheetTitle;
       setSelectedSheetTab(tabToRead);
 
-      const rows = await fetchSheetRows(token, spreadsheetId, tabToRead);
-      const { parsedProjects, parsedTasks } = parseProjectsFromSheetRows(rows);
+      const { parsedProjects, parsedTasks } = parseProjectsFromSheetRows(
+        preview.rows
+      );
       setSheetsPreviewProjects(parsedProjects);
       setSheetsPreviewTasks(parsedTasks);
 
@@ -1046,10 +951,6 @@ export default function App() {
         );
       }
     } catch (err: unknown) {
-      if (err instanceof GoogleAuthExpiredError) {
-        clearAccessToken();
-        setAccessToken(null);
-      }
       setSheetsError(
         err instanceof Error
           ? err.message
@@ -1063,43 +964,16 @@ export default function App() {
   const openCalendarExtractModal = async (focusEventId?: string) => {
     let eventsSource = calendarEvents;
 
-    if (eventsSource.length === 0 || (!accessToken && !focusEventId)) {
-      let token = accessToken;
-      if (!token) {
-        try {
-          setIsLoggingIn(true);
-          const signInRes = await googleSignIn();
-          token = signInRes.accessToken;
-          setAccessToken(token);
-        } catch (err: unknown) {
-          showToast(
-            'error',
-            err instanceof Error
-              ? err.message
-              : 'Conecta tu cuenta de Google para traer eventos del calendario.'
-          );
-          return;
-        } finally {
-          setIsLoggingIn(false);
-        }
+    if (eventsSource.length === 0) {
+      setIsSyncing(true);
+      const syncRes = await syncGoogleCalendar();
+      setIsSyncing(false);
+      if (!syncRes.success) {
+        showToast('error', syncRes.error || 'No se pudo sincronizar calendario.');
+        return;
       }
-
-      if (token && eventsSource.length === 0) {
-        setIsSyncing(true);
-        const syncRes = await syncGoogleCalendar(token);
-        setIsSyncing(false);
-        if (syncRes.authExpired) {
-          clearAccessToken();
-          setAccessToken(null);
-          showToast('error', syncRes.error || 'La sesión de Google expiró.');
-          return;
-        }
-        try {
-          const stored = localStorage.getItem('tt_calendar_events');
-          if (stored) eventsSource = JSON.parse(stored);
-        } catch {
-          // keep current
-        }
+      if ('events' in syncRes && syncRes.events?.length) {
+        eventsSource = syncRes.events;
       }
     }
 
@@ -1175,41 +1049,39 @@ export default function App() {
     });
   };
 
-  const exportToCSV = () => {
-    const filtered = getFilteredEntries();
-    if (filtered.length === 0) {
-      showToast('info', 'No hay registros en el rango seleccionado para exportar.');
+  const exportToCSV = async () => {
+    const week = getBogotaWeekDates();
+    const start =
+      reportRange === 'week'
+        ? week[0]
+        : reportRange === 'month'
+        ? getBogotaDateString(0).slice(0, 8) + '01'
+        : reportStart || week[0];
+    const end =
+      reportRange === 'week'
+        ? week[6]
+        : reportRange === 'month'
+        ? getBogotaDateString(0)
+        : reportEnd || week[6];
+    const url = api.exportCsvUrl({
+      start,
+      end,
+      userId: reportUserFilter !== 'all' ? reportUserFilter : undefined,
+    });
+    const res = await fetch(url, { credentials: 'include' });
+    if (!res.ok) {
+      showToast('error', 'No se pudo exportar CSV.');
       return;
     }
-
-    let csvContent = '\uFEFF';
-    csvContent +=
-      'Fecha,Colaborador,Proyecto,Tarea,Nota,Hora Inicio,Hora Fin,Duración (Horas)\n';
-
-    filtered.forEach((entry) => {
-      const userName = users.find((u) => u.id === entry.userId)?.name || '';
-      const projName = projects.find((p) => p.id === entry.projectId)?.name || '';
-      const taskName = tasks.find((t) => t.id === entry.taskId)?.name || '';
-      const durationHours = (entry.durationMinutes / 60).toFixed(2);
-      const row = `"${entry.date}","${userName}","${projName}","${taskName}","${entry.note.replace(
-        /"/g,
-        '""'
-      )}","${entry.startTime}","${entry.endTime}",${durationHours}`;
-      csvContent += row + '\n';
-    });
-
-    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
+    const blob = await res.blob();
+    const objectUrl = URL.createObjectURL(blob);
     const link = document.createElement('a');
-    link.setAttribute('href', url);
-    link.setAttribute(
-      'download',
-      `reporte_horas_timetrack_${getBogotaDateString(0)}.csv`
-    );
+    link.href = objectUrl;
+    link.download = `reporte_horas_timetrack_${getBogotaDateString(0)}.csv`;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
-    URL.revokeObjectURL(url);
+    URL.revokeObjectURL(objectUrl);
     showToast('success', 'Archivo CSV descargado.');
   };
 
@@ -1226,55 +1098,18 @@ export default function App() {
       confirmLabel: 'Crear hoja en Google Sheets',
       variant: 'primary',
       onConfirm: async () => {
-        let token = accessToken;
-        if (!token) {
-          try {
-            const signInRes = await googleSignIn();
-            token = signInRes.accessToken;
-            setAccessToken(token);
-          } catch {
-            showToast(
-              'error',
-              'Debes autorizar el acceso a Google para crear hojas de cálculo.'
-            );
-            return;
-          }
-        }
-
         setIsExportingSheets(true);
         try {
-          const rows: (string | number)[][] = [
-            [
-              'Fecha',
-              'Colaborador',
-              'Proyecto',
-              'Tarea',
-              'Nota',
-              'Hora Inicio',
-              'Hora Fin',
-              'Duración (Horas)',
-            ],
-            ...filtered.map((entry) => [
-              entry.date,
-              users.find((u) => u.id === entry.userId)?.name || '',
-              projects.find((p) => p.id === entry.projectId)?.name || '',
-              tasks.find((t) => t.id === entry.taskId)?.name || '',
-              entry.note,
-              entry.startTime,
-              entry.endTime,
-              Number((entry.durationMinutes / 60).toFixed(2)),
-            ]),
-          ];
-
           const title = `TimeTrack Reporte ${getBogotaDateString(0)}`;
-          const result = await exportReportToGoogleSheets(token, title, rows);
-          setSheetsExportUrl(result.spreadsheetUrl);
+          const result = await api.exportSheets({
+            title,
+            start: reportStart || getBogotaWeekDates()[0],
+            end: reportEnd || getBogotaWeekDates()[6],
+            userId: reportUserFilter,
+          });
+          setSheetsExportUrl(result.url);
           showToast('success', 'Reporte exportado exitosamente a Google Sheets.');
         } catch (err: unknown) {
-          if (err instanceof GoogleAuthExpiredError) {
-            clearAccessToken();
-            setAccessToken(null);
-          }
           showToast(
             'error',
             err instanceof Error
@@ -1403,17 +1238,29 @@ export default function App() {
             </button>
           </div>
 
-          <button
-            type="button"
-            onClick={() => {
-              enterDemoMode();
-              setAuthError(null);
-              showToast('info', 'Modo demo activo: datos de ejemplo, sin Google.');
-            }}
-            className="w-full border border-slate-200 rounded-lg py-2.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 transition-colors cursor-pointer"
-          >
-            Entrar en modo demo (sin Google)
-          </button>
+          {import.meta.env.DEV && (
+            <div className="space-y-2 pt-2 border-t border-slate-100">
+              <p className="text-[11px] text-slate-500 text-center">
+                Desarrollo local (sin OAuth de Google)
+              </p>
+              <button
+                type="button"
+                onClick={() => handleDevLogin('digital@theideasfactory.com.co')}
+                disabled={isLoggingIn}
+                className="w-full border border-emerald-200 bg-emerald-50 rounded-lg py-2.5 text-xs font-semibold text-emerald-800 hover:bg-emerald-100 transition-colors cursor-pointer"
+              >
+                Dev login — Admin (digital@…)
+              </button>
+              <button
+                type="button"
+                onClick={() => handleDevLogin('felipe@theideasfactory.com.co')}
+                disabled={isLoggingIn}
+                className="w-full border border-slate-200 rounded-lg py-2.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 transition-colors cursor-pointer"
+              >
+                Dev login — Usuario (felipe@…)
+              </button>
+            </div>
+          )}
 
           <p className="text-[11px] text-slate-400 text-center">
             Zona horaria configurada: América/Bogotá (GMT-5)
@@ -1775,7 +1622,7 @@ export default function App() {
               </div>
 
               {/* Calendar Connection / Suggestions Banner */}
-              {!accessToken && isCalendarConnected && (
+              {isCalendarConnected && (
                 <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
                   <div className="flex items-start gap-3">
                     <span className="bg-slate-100 p-2 rounded-lg text-slate-700 shrink-0">
@@ -1902,7 +1749,7 @@ export default function App() {
                                   </button>
                                 ) : (
                                   <button
-                                    onClick={() => startTimer(task.id)}
+                                    onClick={() => void startTimer(task.id)}
                                     disabled={!!timer.taskId}
                                     className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 border transition-colors cursor-pointer ${
                                       timer.taskId
@@ -2350,7 +2197,7 @@ export default function App() {
                                     </button>
                                   ) : (
                                     <button
-                                      onClick={() => startTimer(task.id)}
+                                      onClick={() => void startTimer(task.id)}
                                       disabled={!!timer.taskId}
                                       className={`px-2.5 py-1 rounded-md text-xs flex items-center gap-1 border font-semibold cursor-pointer ${
                                         timer.taskId
@@ -2540,8 +2387,8 @@ export default function App() {
                                               '¿Seguro que deseas eliminar este registro de horas?',
                                             confirmLabel: 'Eliminar',
                                             variant: 'danger',
-                                            onConfirm: () => {
-                                              const res = deleteTimeEntry(
+                                            onConfirm: async () => {
+                                              const res = await deleteTimeEntry(
                                                 entry.id
                                               );
                                               if (!res.success && res.error) {
@@ -2615,11 +2462,7 @@ export default function App() {
                     <RefreshCw
                       className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin' : ''}`}
                     />
-                    {isSyncing
-                      ? 'Sincronizando...'
-                      : accessToken
-                      ? 'Sincronizar ahora'
-                      : 'Conectar y sincronizar'}
+                    {isSyncing ? 'Sincronizando...' : 'Sincronizar ahora'}
                   </button>
 
                   <div className="flex items-center space-x-2 bg-white border border-slate-200 px-3 py-1.5 rounded-lg">
@@ -2656,9 +2499,8 @@ export default function App() {
                           Estado de conexión
                         </h3>
                         <p className="text-xs text-slate-600 mt-1">
-                          {accessToken
-                            ? 'Conectado a tu Google Calendar primario.'
-                            : 'Autoriza tu sesión actual para leer nuevos eventos de Google Calendar.'}
+                          Calendar y Sheets usan los permisos de tu sesión Google
+                          (o dev-login local sin Calendar).
                         </p>
                         {lastCalendarSync && (
                           <p className="text-[11px] text-slate-400 mt-1">
@@ -2670,11 +2512,11 @@ export default function App() {
                         )}
                       </div>
 
-                      {!accessToken && (
+                      {import.meta.env.DEV && (
                         <button
                           type="button"
-                          onClick={handleSyncNow}
-                          disabled={isLoggingIn || isSyncing}
+                          onClick={handleGoogleSignIn}
+                          disabled={isLoggingIn}
                           className="gsi-material-button w-full"
                         >
                           <div className="gsi-material-button-state" />
@@ -2683,7 +2525,7 @@ export default function App() {
                               <GoogleGIcon />
                             </div>
                             <span className="gsi-material-button-contents">
-                              Conectar Google Calendar
+                              OAuth Google (producción)
                             </span>
                             <span style={{ display: 'none' }}>
                               Conectar Google Calendar
@@ -2805,10 +2647,11 @@ export default function App() {
                                   <>
                                     {hasMatch ? (
                                       <button
-                                        onClick={() => {
-                                          const res = confirmCalendarSuggestion(
-                                            evt.id
-                                          );
+                                        onClick={async () => {
+                                          const res =
+                                            await confirmCalendarSuggestion(
+                                              evt.id
+                                            );
                                           if (!res.success && res.error) {
                                             showToast('error', res.error);
                                           } else {
@@ -2824,33 +2667,109 @@ export default function App() {
                                         Confirmar
                                       </button>
                                     ) : (
-                                      <>
-                                        {!evt.matchedTaskId && (
-                                          <button
-                                            onClick={() =>
-                                              openCalendarExtractModal(evt.id)
+                                      <div className="flex flex-col sm:flex-row items-end gap-2 w-full sm:w-auto">
+                                        <select
+                                          value={
+                                            calendarPicks[evt.id]?.projectId ||
+                                            evt.matchedProjectId ||
+                                            ''
+                                          }
+                                          onChange={(e) => {
+                                            const projectId = e.target.value;
+                                            const firstTask = tasks.find(
+                                              (t) => t.projectId === projectId
+                                            );
+                                            setCalendarPicks((prev) => ({
+                                              ...prev,
+                                              [evt.id]: {
+                                                projectId,
+                                                taskId: firstTask?.id || '',
+                                              },
+                                            }));
+                                          }}
+                                          className="text-xs border border-slate-200 rounded-lg px-2 py-1.5 bg-white min-w-[140px]"
+                                        >
+                                          <option value="">Proyecto…</option>
+                                          {projects
+                                            .filter((p) => p.active)
+                                            .map((p) => (
+                                              <option key={p.id} value={p.id}>
+                                                {p.name}
+                                              </option>
+                                            ))}
+                                        </select>
+                                        <select
+                                          value={
+                                            calendarPicks[evt.id]?.taskId ||
+                                            evt.matchedTaskId ||
+                                            ''
+                                          }
+                                          onChange={(e) => {
+                                            const projectId =
+                                              calendarPicks[evt.id]?.projectId ||
+                                              evt.matchedProjectId ||
+                                              '';
+                                            setCalendarPicks((prev) => ({
+                                              ...prev,
+                                              [evt.id]: {
+                                                projectId,
+                                                taskId: e.target.value,
+                                              },
+                                            }));
+                                          }}
+                                          className="text-xs border border-slate-200 rounded-lg px-2 py-1.5 bg-white min-w-[140px]"
+                                        >
+                                          <option value="">Tarea…</option>
+                                          {tasks
+                                            .filter(
+                                              (t) =>
+                                                t.projectId ===
+                                                (calendarPicks[evt.id]
+                                                  ?.projectId ||
+                                                  evt.matchedProjectId)
+                                            )
+                                            .map((t) => (
+                                              <option key={t.id} value={t.id}>
+                                                {t.name}
+                                              </option>
+                                            ))}
+                                        </select>
+                                        <button
+                                          onClick={async () => {
+                                            const pick = calendarPicks[evt.id];
+                                            const res =
+                                              await confirmCalendarSuggestion(
+                                                evt.id,
+                                                undefined,
+                                                pick?.projectId ||
+                                                  evt.matchedProjectId,
+                                                pick?.taskId ||
+                                                  evt.matchedTaskId
+                                              );
+                                            if (!res.success && res.error) {
+                                              showToast('error', res.error);
+                                            } else {
+                                              showToast(
+                                                'success',
+                                                'Evento registrado.'
+                                              );
                                             }
-                                            className="bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer flex items-center gap-1"
-                                          >
-                                            <CalendarPlus className="w-3.5 h-3.5" />
-                                            Crear tarea
-                                          </button>
-                                        )}
+                                          }}
+                                          className="bg-emerald-600 hover:bg-emerald-700 text-white px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer flex items-center gap-1"
+                                        >
+                                          <Check className="w-3.5 h-3.5" />
+                                          Confirmar
+                                        </button>
                                         <button
                                           onClick={() =>
-                                            openNewEntryModal({
-                                              date: evt.date,
-                                              startTime: evt.startTime,
-                                              endTime: evt.endTime,
-                                              note: `Calendario: ${evt.title}`,
-                                              calendarEventId: evt.id,
-                                            })
+                                            openCalendarExtractModal(evt.id)
                                           }
-                                          className="bg-slate-100 hover:bg-slate-200 text-slate-700 px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer"
+                                          className="bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer flex items-center gap-1"
                                         >
-                                          Asociar
+                                          <CalendarPlus className="w-3.5 h-3.5" />
+                                          Crear tarea
                                         </button>
-                                      </>
+                                      </div>
                                     )}
                                     <button
                                       onClick={() =>
@@ -3217,8 +3136,9 @@ export default function App() {
               </div>
 
               <form
-                onSubmit={(e) => {
+                onSubmit={async (e) => {
                   e.preventDefault();
+                  await saveSettings(settings);
                   showToast(
                     'success',
                     'Políticas actualizadas correctamente.'
@@ -3278,6 +3198,51 @@ export default function App() {
                 </div>
               </form>
 
+              <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
+                <div className="flex items-center gap-2">
+                  <Upload className="w-4 h-4 text-slate-600" />
+                  <h3 className="text-sm font-bold text-slate-900">
+                    Importar catálogo (Clockify / CSV)
+                  </h3>
+                </div>
+                <p className="text-xs text-slate-500">
+                  Sube un CSV con columnas Cliente, Proyecto y Tarea (idempotente).
+                </p>
+                <label className="inline-flex items-center gap-2 bg-slate-900 hover:bg-slate-800 text-white px-4 py-2 rounded-lg text-xs font-semibold cursor-pointer">
+                  <Upload className="w-3.5 h-3.5" />
+                  {catalogImporting ? 'Importando…' : 'Elegir CSV / Excel'}
+                  <input
+                    type="file"
+                    accept=".csv,text/csv"
+                    className="hidden"
+                    disabled={catalogImporting}
+                    onChange={async (e) => {
+                      const file = e.target.files?.[0];
+                      if (!file) return;
+                      setCatalogImporting(true);
+                      try {
+                        const text = await file.text();
+                        const res = await importCatalogFile(text);
+                        showToast(
+                          'success',
+                          `Catálogo importado: +${res.tasksAdded ?? 0} tareas, ${res.projectsUpserted ?? 0} proyectos.`
+                        );
+                      } catch (err: unknown) {
+                        showToast(
+                          'error',
+                          err instanceof Error
+                            ? err.message
+                            : 'Error al importar catálogo.'
+                        );
+                      } finally {
+                        setCatalogImporting(false);
+                        e.target.value = '';
+                      }
+                    }}
+                  />
+                </label>
+              </div>
+
               {/* Team Directory & Roles */}
               <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
                 <div className="flex items-center gap-2">
@@ -3288,9 +3253,9 @@ export default function App() {
                 </div>
 
                 <form
-                  onSubmit={(e) => {
+                  onSubmit={async (e) => {
                     e.preventDefault();
-                    const res = addTeamMember(
+                    const res = await addTeamMember(
                       newMemberName,
                       newMemberEmail,
                       newMemberRole
@@ -3623,7 +3588,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => {
-                    stopTimer(false);
+                    void stopTimer(false);
                     setShowStopTimerModal(false);
                   }}
                   className="bg-red-50 hover:bg-red-100 border border-red-200 text-red-700 px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer"
@@ -4195,8 +4160,8 @@ export default function App() {
               <button
                 type="button"
                 disabled={sheetsPreviewProjects.length === 0}
-                onClick={() => {
-                  const res = importProjectsAndTasksFromSheet(
+                onClick={async () => {
+                  const res = await importProjectsAndTasksFromSheet(
                     sheetsPreviewProjects,
                     sheetsPreviewTasks
                   );
@@ -4398,7 +4363,7 @@ export default function App() {
                   projects.length === 0 ||
                   calExtractDrafts.filter((d) => d.selected).length === 0
                 }
-                onClick={() => {
+                onClick={async () => {
                   const selectedItems = calExtractDrafts
                     .filter((d) => d.selected)
                     .map((d) => ({
@@ -4409,7 +4374,7 @@ export default function App() {
                       dueDate: d.date,
                       description: `Extraída de Google Calendar (${d.date} ${d.startTime}-${d.endTime})`,
                     }));
-                  const res = extractTasksFromCalendarEvents(selectedItems);
+                  const res = await extractTasksFromCalendarEvents(selectedItems);
                   showToast(
                     'success',
                     `${res.created} tarea(s) extraída(s) de Google Calendar${

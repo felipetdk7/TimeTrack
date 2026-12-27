@@ -71,6 +71,22 @@ Diseñada para equipos que necesitan visibilidad transparente de horas trabajada
    npm run build
    ```
 
+### Cloudflare Workers + D1 (backend)
+
+El backend vive en `worker/` (Hono + D1). El mismo Worker sirve la SPA (`dist/`) y `/api/*`.
+
+```bash
+cp .dev.vars.example .dev.vars   # SESSION_SECRET, Google OAuth opcional
+npm run build
+npx wrangler d1 migrations apply timetrack-tif-db --local
+npm run dev:worker                 # http://127.0.0.1:8787
+npm run test:calendar
+npm run test:smoke
+npx wrangler deploy                # producción: timetrack.tifagency.com
+```
+
+En desarrollo, `npm run dev` (Vite) proxya `/api` al Worker en el puerto 8787.
+
 ---
 
 ## 🤖 Documentación para Agentes de IA y Harnesses

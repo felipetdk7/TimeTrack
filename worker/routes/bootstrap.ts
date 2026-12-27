@@ -1,0 +1,95 @@
+import { Hono } from 'hono';
+import type { Env, AppVars } from '../env';
+import { requireAuth } from '../middleware/auth';
+import { mapEntry, mapProject, mapTask, mapUser } from '../lib/mappers';
+import { getSettings } from '../lib/settings';
+
+export const bootstrapRoutes = new Hono<{
+  Bindings: Env;
+  Variables: AppVars;
+}>();
+
+bootstrapRoutes.get('/bootstrap', requireAuth, async (c) => {
+  const userId = c.get('userId');
+  const role = c.get('userRole');
+
+  const settings = await getSettings(c.env.DB);
+
+  const usersResult = await c.env.DB.prepare(
+    'SELECT id, email, name, avatar_url, role FROM users WHERE active = 1 ORDER BY name'
+  ).all<{
+    id: string;
+    email: string;
+    name: string;
+    avatar_url: string | null;
+    role: 'admin' | 'employee';
+  }>();
+
+  const projectsResult = await c.env.DB.prepare(
+    `SELECT p.id, p.name, p.color, p.active, c.name as client_name
+     FROM projects p
+     JOIN clients c ON c.id = p.client_id
+     WHERE p.active = 1
+     ORDER BY p.name`
+  ).all<{
+    id: string;
+    name: string;
+    color: string;
+    active: number;
+    client_name: string;
+  }>();
+
+  const tasksResult = await c.env.DB.prepare(
+    `SELECT id, project_id, name, status, assignee_id, estimated_hours FROM tasks WHERE active = 1`
+  ).all<{
+    id: string;
+    project_id: string;
+    name: string;
+    status: string;
+    assignee_id: string | null;
+    estimated_hours: number;
+  }>();
+
+  const entriesSql =
+    role === 'admin'
+      ? `SELECT * FROM time_entries WHERE is_running = 0 ORDER BY started_at DESC LIMIT 5000`
+      : `SELECT * FROM time_entries WHERE user_id = ? AND is_running = 0 ORDER BY started_at DESC LIMIT 2000`;
+
+  const entriesResult =
+    role === 'admin'
+      ? await c.env.DB.prepare(entriesSql).all()
+      : await c.env.DB.prepare(entriesSql).bind(userId).all();
+
+  const running = await c.env.DB.prepare(
+    `SELECT * FROM time_entries WHERE user_id = ? AND is_running = 1 LIMIT 1`
+  )
+    .bind(userId)
+    .first();
+
+  const me = (usersResult.results || []).find(
+    (u: { id: string }) => u.id === userId
+  );
+
+  let timer = { taskId: null as string | null, startTime: null as string | null };
+  if (running) {
+    timer = {
+      taskId: running.task_id as string,
+      startTime: running.started_at as string,
+    };
+  }
+
+  return c.json({
+    settings: {
+      lockDays: settings.lockDays,
+      companyDomain: settings.companyDomain,
+    },
+    user: me ? mapUser(me) : null,
+    users: (usersResult.results || []).map(mapUser),
+    projects: (projectsResult.results || []).map(mapProject),
+    tasks: (tasksResult.results || []).map(mapTask),
+    entries: (entriesResult.results || []).map((r: Record<string, unknown>) =>
+      mapEntry(r as Parameters<typeof mapEntry>[0])
+    ),
+    timer,
+  });
+});

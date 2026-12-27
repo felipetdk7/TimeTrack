@@ -1,0 +1,32 @@
+name = "timetrack-tif"
+main = "worker/index.ts"
+compatibility_date = "2025-02-10"
+compatibility_flags = ["nodejs_compat"]
+
+[assets]
+directory = "./dist"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "timetrack-tif-db"
+database_id = "00000000-0000-0000-0000-000000000001"
+migrations_dir = "migrations"
+
+[vars]
+ENVIRONMENT = "development"
+ALLOWED_DOMAIN = "theideasfactory.com.co"
+ADMIN_EMAILS = "digital@theideasfactory.com.co"
+
+[env.production]
+vars = { ENVIRONMENT = "production" }
+
+[[env.production.d1_databases]]
+binding = "DB"
+database_name = "timetrack-tif-db"
+database_id = "00000000-0000-0000-0000-000000000001"
+migrations_dir = "migrations"
+
+[dev]
+port = 8787

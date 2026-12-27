@@ -1,0 +1,217 @@
+import type { D1Database } from '@cloudflare/workers-types';
+import { Hono } from 'hono';
+import type { Env, AppVars } from '../env';
+import { requireAuth } from '../middleware/auth';
+import {
+  matchEventToCatalog,
+  shouldSkipCalendarTitle,
+} from '../lib/calendar-parser';
+import { fetchCalendarEvents, getValidAccessToken } from '../lib/google';
+import { bogotaDateFromIso, bogotaDateString, bogotaTimeFromIso } from '../lib/bogota';
+import { entryTimesToIso, mapEntry } from '../lib/mappers';
+import {
+  hasOverlap,
+  isEntryLocked,
+  loadLockDays,
+} from '../lib/entries-logic';
+
+export const calendarRoutes = new Hono<{ Bindings: Env; Variables: AppVars }>();
+
+async function loadCatalog(db: D1Database) {
+  const clients =
+    (
+      await db.prepare('SELECT id, name FROM clients WHERE active = 1').all<{
+        id: string;
+        name: string;
+      }>()
+    ).results || [];
+  const projects =
+    (
+      await db.prepare(
+        `SELECT p.id, p.name, p.client_id, c.name as client_name
+         FROM projects p JOIN clients c ON c.id = p.client_id WHERE p.active = 1`
+      ).all<{
+        id: string;
+        name: string;
+        client_id: string;
+        client_name: string;
+      }>()
+    ).results?.map((p) => ({
+      id: p.id,
+      name: p.name,
+      clientId: p.client_id,
+      clientName: p.client_name,
+    })) || [];
+  const tasks =
+    (
+      await db.prepare(
+        'SELECT id, name, project_id FROM tasks WHERE active = 1'
+      ).all<{ id: string; name: string; project_id: string }>()
+    ).results?.map((t) => ({
+      id: t.id,
+      name: t.name,
+      projectId: t.project_id,
+    })) || [];
+  const rules =
+    (
+      await db.prepare(
+        'SELECT pattern, project_id, task_id, priority FROM calendar_rules WHERE active = 1'
+      ).all<{
+        pattern: string;
+        project_id: string | null;
+        task_id: string | null;
+        priority: number;
+      }>()
+    ).results?.map((r) => ({
+      pattern: r.pattern,
+      projectId: r.project_id,
+      taskId: r.task_id,
+      priority: r.priority,
+    })) || [];
+  return { clients, projects, tasks, rules };
+}
+
+calendarRoutes.get('/calendar/suggestions', requireAuth, async (c) => {
+  const userId = c.get('userId');
+  const token = await getValidAccessToken(c.env, c.env.DB, userId);
+  if (!token) {
+    return c.json({ error: 'Conecta Google Calendar (inicia sesión con Google).' }, 400);
+  }
+
+  const minDate = bogotaDateString(-7);
+  const maxDate = bogotaDateString(7);
+  const timeMin = `${minDate}T00:00:00-05:00`;
+  const timeMax = `${maxDate}T23:59:59-05:00`;
+
+  const events = await fetchCalendarEvents(token, timeMin, timeMax);
+  const catalog = await loadCatalog(c.env.DB);
+
+  const imported = await c.env.DB.prepare(
+    `SELECT calendar_event_id FROM time_entries WHERE user_id = ? AND calendar_event_id IS NOT NULL`
+  )
+    .bind(userId)
+    .all<{ calendar_event_id: string }>();
+  const importedSet = new Set(
+    (imported.results || []).map((r) => r.calendar_event_id)
+  );
+
+  const suggestions = [];
+  for (const evt of events) {
+    if (shouldSkipCalendarTitle(evt.title)) continue;
+    if (importedSet.has(evt.id)) continue;
+
+    const match = matchEventToCatalog(
+      evt.title,
+      catalog.projects,
+      catalog.tasks,
+      catalog.clients,
+      catalog.rules
+    );
+
+    suggestions.push({
+      id: evt.id,
+      title: evt.title,
+      date: bogotaDateFromIso(evt.startIso),
+      startTime: bogotaTimeFromIso(evt.startIso),
+      endTime: bogotaTimeFromIso(evt.endIso),
+      matchedProjectId: match.projectId,
+      matchedTaskId: match.taskId,
+      status: 'pending' as const,
+    });
+  }
+
+  return c.json({ events: suggestions, syncedAt: new Date().toISOString() });
+});
+
+calendarRoutes.post('/calendar/confirm', requireAuth, async (c) => {
+  const body = await c.req.json<{
+    eventId: string;
+    projectId: string;
+    taskId: string;
+    note?: string;
+    date?: string;
+    startTime?: string;
+    endTime?: string;
+    title?: string;
+  }>();
+
+  const userId = c.get('userId');
+  const role = c.get('userRole');
+
+  const dup = await c.env.DB.prepare(
+    `SELECT id FROM time_entries WHERE user_id = ? AND calendar_event_id = ?`
+  )
+    .bind(userId, body.eventId)
+    .first();
+  if (dup) {
+    return c.json({ error: 'Evento ya registrado.' }, 400);
+  }
+
+  const date = body.date!;
+  const startTime = body.startTime!;
+  const endTime = body.endTime!;
+
+  const lockDays = await loadLockDays(c.env.DB);
+  if (isEntryLocked(date, lockDays, role === 'admin')) {
+    return c.json({ error: 'Período cerrado.' }, 400);
+  }
+
+  const slices = (
+    await c.env.DB.prepare(
+      `SELECT id, user_id, started_at, ended_at FROM time_entries WHERE user_id = ? AND is_running = 0`
+    )
+      .bind(userId)
+      .all()
+  ).results?.map((r) => {
+    const row = r as {
+      id: string;
+      user_id: string;
+      started_at: string;
+      ended_at: string;
+    };
+    return {
+      id: row.id,
+      userId: row.user_id,
+      date: bogotaDateFromIso(row.started_at),
+      startTime: bogotaTimeFromIso(row.started_at),
+      endTime: bogotaTimeFromIso(row.ended_at),
+    };
+  }) || [];
+
+  if (hasOverlap(slices, userId, date, startTime, endTime)) {
+    return c.json({ error: 'Cruce de horario.' }, 400);
+  }
+
+  const { startedAt, endedAt, durationSeconds } = entryTimesToIso(
+    date,
+    startTime,
+    endTime
+  );
+
+  const id = crypto.randomUUID();
+  await c.env.DB.prepare(
+    `INSERT INTO time_entries (
+      id, user_id, project_id, task_id, description, started_at, ended_at,
+      duration_seconds, is_running, source, calendar_event_id
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 'calendar', ?)`
+  )
+    .bind(
+      `entry-${id}`,
+      userId,
+      body.projectId,
+      body.taskId,
+      body.note || `Calendario: ${body.title || body.eventId}`,
+      startedAt,
+      endedAt,
+      durationSeconds,
+      body.eventId
+    )
+    .run();
+
+  const row = await c.env.DB.prepare('SELECT * FROM time_entries WHERE id = ?')
+    .bind(`entry-${id}`)
+    .first();
+  return c.json({
+    entry: row ? mapEntry(row as Parameters<typeof mapEntry>[0]) : null,
+  });
+});
