@@ -6,6 +6,7 @@ import {
   matchEventToCatalog,
   shouldSkipCalendarTitle,
 } from '../lib/calendar-parser';
+import { loadLearnedRules, rememberCalendarMatch } from '../lib/match-memory';
 import { fetchCalendarEvents, getValidAccessToken } from '../lib/google';
 import { bogotaDateFromIso, bogotaDateString, bogotaTimeFromIso } from '../lib/bogota';
 import { entryTimesToIso, mapEntry } from '../lib/mappers';
@@ -125,6 +126,7 @@ calendarRoutes.get('/calendar/suggestions', requireAuth, async (c) => {
     );
   }
   const catalog = await loadCatalog(c.env.DB);
+  const learned = await loadLearnedRules(c.env.DB, userId);
 
   const imported = await c.env.DB.prepare(
     `SELECT calendar_event_id FROM time_entries WHERE user_id = ? AND calendar_event_id IS NOT NULL`
@@ -145,7 +147,8 @@ calendarRoutes.get('/calendar/suggestions', requireAuth, async (c) => {
       catalog.projects,
       catalog.tasks,
       catalog.clients,
-      catalog.rules
+      catalog.rules,
+      learned
     );
 
     suggestions.push({
@@ -156,6 +159,7 @@ calendarRoutes.get('/calendar/suggestions', requireAuth, async (c) => {
       endTime: bogotaTimeFromIso(evt.endIso),
       matchedProjectId: match.projectId,
       matchedTaskId: match.taskId,
+      matchSource: match.matchSource,
       status: 'pending' as const,
     });
   }
@@ -248,6 +252,16 @@ calendarRoutes.post('/calendar/confirm', requireAuth, async (c) => {
     )
     .run();
 
+  if (body.title && body.projectId) {
+    await rememberCalendarMatch(
+      c.env.DB,
+      userId,
+      body.title,
+      body.projectId,
+      body.taskId || null
+    );
+  }
+
   const row = await c.env.DB.prepare('SELECT * FROM time_entries WHERE id = ?')
     .bind(`entry-${id}`)
     .first();
@@ -264,6 +278,7 @@ calendarRoutes.post('/tasks', requireAuth, async (c) => {
     status?: string;
     assigneeId?: string;
     estimatedHours?: number;
+    calendarTitle?: string;
   }>();
   const name = (body.name || '').trim();
   if (!body.projectId || !name) {
@@ -295,7 +310,11 @@ calendarRoutes.post('/tasks', requireAuth, async (c) => {
     )
       .bind(assignee, inactive.id)
       .run();
-    return c.json({ id: inactive.id, existed: false });
+    if (body.calendarTitle) {
+    const rememberedId = inactive.id;
+    await rememberCalendarMatch(c.env.DB, userId, body.calendarTitle, body.projectId, rememberedId);
+  }
+  return c.json({ id: inactive.id, existed: false });
   }
 
   if (existing) {
@@ -305,7 +324,11 @@ calendarRoutes.post('/tasks', requireAuth, async (c) => {
     )
       .bind(role === 'admin' ? body.assigneeId || userId : userId, existing.id)
       .run();
-    return c.json({ id: existing.id, existed: true });
+    if (body.calendarTitle) {
+    const rememberedId = existing.id;
+    await rememberCalendarMatch(c.env.DB, userId, body.calendarTitle, body.projectId, rememberedId);
+  }
+  return c.json({ id: existing.id, existed: true });
   }
 
   const assignee = role === 'admin' ? body.assigneeId || userId : userId;
@@ -316,6 +339,9 @@ calendarRoutes.post('/tasks', requireAuth, async (c) => {
   )
     .bind(id, body.projectId, name, body.status || 'To do', assignee, body.estimatedHours ?? 8)
     .run();
+  if (body.calendarTitle && body.projectId) {
+    await rememberCalendarMatch(c.env.DB, userId, body.calendarTitle, body.projectId, id);
+  }
   return c.json({ id, existed: false });
 });
 

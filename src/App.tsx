@@ -26,6 +26,7 @@ import {
   CalendarPlus,
   Upload,
 } from 'lucide-react';
+import { AgentsPanel } from './AgentsPanel';
 import {
   useTimeTrackStore,
   Project,
@@ -270,7 +271,7 @@ export default function App() {
 
   // UI State
   const [activeTab, setActiveTab] = useState<
-    'week' | 'projects' | 'tasks' | 'entries' | 'calendar' | 'reports' | 'settings'
+    'week' | 'projects' | 'tasks' | 'entries' | 'calendar' | 'reports' | 'settings' | 'agents'
   >('week');
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
@@ -1135,7 +1136,7 @@ export default function App() {
     const mins = Math.max(15, toMins(evt.endTime) - toMins(evt.startTime));
     const estimatedHours = Math.max(0.5, Number((mins / 60).toFixed(1)));
     const res = await extractTasksFromCalendarEvents([
-      { eventId: evt.id, projectId, taskName, estimatedHours, dueDate: evt.date },
+      { eventId: evt.id, projectId, taskName, estimatedHours, dueDate: evt.date, calendarTitle: evt.title },
     ]);
     if (res.created > 0) {
       showToast('success', 'Tarea creada y asignada a ti.');
@@ -1703,6 +1704,17 @@ export default function App() {
                   {pendingSuggestionsCount}
                 </span>
               )}
+            </button>
+
+            <button
+              onClick={() => setActiveTab('agents')}
+              className={`w-full flex items-center space-x-3 px-3 py-2 rounded-lg text-sm font-medium transition-colors cursor-pointer ${
+                activeTab === 'agents'
+                  ? 'bg-emerald-50 text-emerald-900'
+                  : 'text-slate-600 hover:bg-slate-50'
+              }`}
+            >
+              <span>Agentes / MCP</span>
             </button>
 
             {activeUser.role === 'Admin' && (
@@ -2908,8 +2920,12 @@ export default function App() {
                                     ? '✓ Registrado'
                                     : evt.status === 'discarded'
                                     ? 'Descartado'
-                                    : hasMatch
-                                    ? 'Sugerencia lista'
+                                    : evt.matchSource === 'history'
+                                    ? 'Sugerido (tu historial)'
+                                    : evt.matchSource === 'exact'
+                                    ? 'Coincidencia exacta'
+                                    : evt.matchSource === 'suggested' || evt.matchedProjectId
+                                    ? 'Sugerido'
                                     : pickedProjectId
                                     ? 'Proyecto elegido'
                                     : 'Sin coincidencia'}
@@ -2934,7 +2950,7 @@ export default function App() {
 
                               {isPending && (
                                 <div className="flex flex-wrap items-center gap-2 pt-1">
-                                  {!hasMatch && (
+                                  {(
                                     <>
                                       <ProjectSearchPicker
                                         projects={projects}
@@ -2977,20 +2993,14 @@ export default function App() {
                                   )}
                                   <div className="flex flex-wrap items-center gap-2 sm:ml-auto">
                                     <button
-                                      disabled={
-                                        hasMatch
-                                          ? false
-                                          : !pickedProjectId || !pickedTaskId
-                                      }
+                                      disabled={!pickedProjectId || !pickedTaskId}
                                       title={
                                         !hasMatch && (!pickedProjectId || !pickedTaskId)
                                           ? 'Selecciona proyecto y tarea para confirmar'
                                           : undefined
                                       }
                                       onClick={async () => {
-                                        const res = hasMatch
-                                          ? await confirmCalendarSuggestion(evt.id)
-                                          : await confirmCalendarSuggestion(
+                                        const res = await confirmCalendarSuggestion(
                                               evt.id,
                                               undefined,
                                               pickedProjectId,
@@ -3010,7 +3020,7 @@ export default function App() {
                                       <Check className="w-3.5 h-3.5" />
                                       Confirmar
                                     </button>
-                                    {!hasMatch && (
+                                    {(
                                       <button
                                         disabled={!pickedProjectId}
                                         title={
@@ -3383,6 +3393,8 @@ export default function App() {
             </div>
           )}
 
+          {activeTab === 'agents' && <AgentsPanel />}
+
           {/* TAB 7: CONFIGURACIÓN (ADMIN ONLY) */}
           {activeTab === 'settings' && activeUser.role === 'Admin' && (
             <div className="space-y-6 max-w-2xl">
@@ -3697,6 +3709,16 @@ export default function App() {
             </div>
 
             <div className="space-y-1">
+              <button
+                onClick={() => {
+                  setActiveTab('agents');
+                  setIsMobileMenuOpen(false);
+                }}
+                className="w-full text-left px-3 py-2 rounded-md text-sm font-medium flex items-center space-x-2 text-slate-700 hover:bg-slate-50"
+              >
+                <span>Agentes / MCP</span>
+              </button>
+
               <button
                 onClick={() => {
                   setActiveTab('entries');
@@ -4641,6 +4663,7 @@ export default function App() {
                       estimatedHours: d.estimatedHours,
                       dueDate: d.date,
                       description: `Extraída de Google Calendar (${d.date} ${d.startTime}-${d.endTime})`,
+                      calendarTitle: calendarEvents.find((e) => e.id === d.eventId)?.title || d.taskName,
                     }));
                   const res = await extractTasksFromCalendarEvents(selectedItems);
                   showToast(

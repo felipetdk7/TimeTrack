@@ -50,6 +50,7 @@ export interface CalendarEvent {
   date: string;
   matchedProjectId?: string;
   matchedTaskId?: string;
+  matchSource?: 'history' | 'exact' | 'suggested';
   status: 'pending' | 'confirmed' | 'discarded';
 }
 
@@ -549,6 +550,7 @@ export const useTimeTrackStore = () => {
       estimatedHours: number;
       dueDate?: string;
       description?: string;
+      calendarTitle?: string;
     }>
   ): Promise<{ created: number; skipped: number }> => {
     let created = 0;
@@ -558,21 +560,13 @@ export const useTimeTrackStore = () => {
         skipped++;
         continue;
       }
-      const exists = tasks.some(
-        (t) =>
-          t.projectId === sel.projectId &&
-          t.name.trim().toLowerCase() === sel.taskName.trim().toLowerCase()
-      );
-      if (exists) {
-        skipped++;
-        continue;
-      }
       try {
         const res = await api.addTask({
           projectId: sel.projectId,
           name: sel.taskName.trim(),
           estimatedHours: sel.estimatedHours,
           assigneeId: activeUser?.id,
+          calendarTitle: sel.calendarTitle,
         });
         if (res?.existed) skipped++;
         else created++;

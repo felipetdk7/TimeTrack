@@ -79,6 +79,8 @@ const tifProjects = [
 const tifTasks = [
   { id: 'rmwebabout', name: 'Publicar About Us', projectId: 'rmweb' },
 ];
+const tmHistory = (title: string, learned: { patternType: 'exact_title' | 'prefix'; patternKey: string; projectId: string; taskId: string | null }[]) =>
+  matchEventToCatalog(title, tifProjects, tifTasks, tifClients, [], learned);
 const tm = (title: string) =>
   matchEventToCatalog(title, tifProjects, tifTasks, tifClients);
 
@@ -87,11 +89,11 @@ assert(m.projectId === 'rmweb' && m.taskId === 'rmwebabout', 'RM prefix + existi
 m = tm('RM - Otra cosa nueva');
 assert(!m.projectId, 'RM prefix with several projects and no task stays blank');
 m = tm('BML - Conexión Merchant');
-assert(!m.projectId, 'BML prefix with several projects stays blank');
+assert(m.projectId === 'bmlweb' && m.matchSource === 'suggested', 'BML merchant keyword suggests BML - Web');
 m = tm('Bespoke Modular - Cotizaciones fix');
-assert(!m.projectId, 'Bespoke Modular client name with several projects stays blank');
+assert(m.projectId === 'bmlweb' && m.matchSource === 'suggested', 'Bespoke Modular cotizaciones suggests BML - Web');
 m = tm('IOA / RM - Correo solicitudes');
-assert(!m.projectId, 'multi-client prefix stays blank');
+assert(!m.projectId, 'multi-client prefix stays blank when area score ties');
 m = tm('Todos los clientes - Revisión sitios en vivo y correo');
 assert(!m.projectId, 'Todos los clientes stays blank');
 m = tm('Validaciones SEO (conexiones y accesos)');
@@ -117,6 +119,18 @@ const extractEnd = appSource.indexOf('const getFilteredEntries');
 const extractBody = appSource.slice(extractStart, extractEnd);
 assert(!/projects\[0\]/.test(extractBody), 'extract modal never falls back to projects[0]');
 assert(/projectId: evt\.matchedProjectId \|\| ''/.test(extractBody), 'unmatched extract drafts keep project blank');
+
+
+const learnedPrefix = tmHistory('RM - Otra cosa nueva', [
+  { patternType: 'prefix', patternKey: 'rm', projectId: 'rmhub', taskId: null },
+]);
+assert(learnedPrefix.projectId === 'rmhub' && learnedPrefix.matchSource === 'history', 'learned prefix beats blank smart match');
+const learnedExact = matchEventToCatalog('BML - Conexión Merchant', tifProjects, tifTasks, tifClients, [], [
+  { patternType: 'exact_title', patternKey: 'bml conexion merchant', projectId: 'bmldesign', taskId: null },
+  { patternType: 'prefix', patternKey: 'bml', projectId: 'bmlweb', taskId: null },
+]);
+assert(learnedExact.projectId === 'bmldesign' && learnedExact.matchSource === 'history', 'learned exact title beats prefix history and keyword suggestion');
+assert(tm('RM - Publicar About Us').projectId === 'rmweb', 'RM publicar resolves to RM WEB');
 
 if (process.exitCode) {
   console.error('\nCalendar parser tests failed.');

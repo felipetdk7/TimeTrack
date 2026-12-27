@@ -153,6 +153,7 @@ export const api = {
     status?: string;
     assigneeId?: string;
     estimatedHours?: number;
+    calendarTitle?: string;
   }) => apiFetch<{ id: string; existed?: boolean }>('/api/tasks', { method: 'POST', body: JSON.stringify(data) }),
   updateTask: (id: string, data: Partial<import('../data/store').Task>) =>
     apiFetch(`/api/tasks/${id}`, {
@@ -178,6 +179,26 @@ export const api = {
     }),
   removeUser: (id: string) =>
     apiFetch(`/api/admin/users/${id}`, { method: 'DELETE' }),
+  listTokens: () =>
+    apiFetch<{
+      tokens: Array<{
+        id: string;
+        name: string;
+        tokenPrefix: string;
+        createdAt: string;
+        lastUsedAt: string | null;
+      }>;
+    }>('/api/tokens'),
+  createToken: (name: string) =>
+    apiFetch<{
+      id: string;
+      name: string;
+      token: string;
+      tokenPrefix: string;
+      createdAt: string;
+    }>('/api/tokens', { method: 'POST', body: JSON.stringify({ name }) }),
+  revokeToken: (id: string) =>
+    apiFetch<{ ok: boolean }>('/api/tokens/' + id, { method: 'DELETE' }),
   calendarSuggestions: () =>
     apiFetch<{
       events: import('../data/store').CalendarEvent[];
