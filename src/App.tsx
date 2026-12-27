@@ -1155,6 +1155,39 @@ export default function App() {
     (e) => e.status === 'pending' && e.matchedProjectId && e.matchedTaskId
   ).length;
 
+  // Regular users only see tasks that belong to them: assigned to them,
+  // currently being timed by them, or with at least one of their time entries.
+  // projects / tasks stay as the full active catalog for pickers,
+  // Calendar matching, history and admin management views.
+  const isAdminUser = activeUser?.role === 'Admin';
+  const myTaskIds = new Set<string>();
+  if (activeUser) {
+    for (const e of entries) {
+      if (e.userId === activeUser.id) myTaskIds.add(e.taskId);
+    }
+    if (timer.taskId) myTaskIds.add(timer.taskId);
+  }
+  const belongsToMe = (t: Task): boolean => {
+    if (!activeUser) return false;
+    if (
+      t.assignedTo &&
+      (t.assignedTo === activeUser.id || t.assignedTo === activeUser.email)
+    ) {
+      return true;
+    }
+    return myTaskIds.has(t.id);
+  };
+  const visibleTasks = isAdminUser ? tasks : tasks.filter(belongsToMe);
+  const myProjectIds = new Set<string>(visibleTasks.map((t) => t.projectId));
+  if (activeUser) {
+    for (const e of entries) {
+      if (e.userId === activeUser.id) myProjectIds.add(e.projectId);
+    }
+  }
+  const visibleProjects = isAdminUser
+    ? projects
+    : projects.filter((p) => myProjectIds.has(p.id));
+
   // Loading auth state
   if (!authReady) {
     return (
@@ -1693,10 +1726,13 @@ export default function App() {
                     (t) =>
                       t.assignedTo === activeUser.id && t.status !== 'Done'
                   );
-                  const weekVisibleTasks =
-                    myPending.length > 0
+                  const weekVisibleTasks = isAdminUser
+                    ? myPending.length > 0
                       ? myPending.slice(0, 6)
-                      : tasks.filter((t) => t.status !== 'Done').slice(0, 6);
+                      : tasks.filter((t) => t.status !== 'Done').slice(0, 6)
+                    : visibleTasks
+                        .filter((t) => t.status !== 'Done')
+                        .slice(0, 6);
 
                   return (
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -1770,10 +1806,14 @@ export default function App() {
                       {weekVisibleTasks.length === 0 && (
                         <div className="bg-white rounded-xl p-8 text-center border border-dashed border-slate-300 md:col-span-2 space-y-2">
                           <p className="text-sm font-medium text-slate-700">
-                            No hay tareas activas todavía.
+                            {isAdminUser
+                              ? 'No hay tareas activas todavía.'
+                              : 'Aún no tienes tareas asignadas.'}
                           </p>
                           <p className="text-xs text-slate-500">
-                            Extrae tareas desde tu Google Calendar o importa proyectos desde Google Sheets para empezar a medir tu tiempo.
+                            {isAdminUser
+                              ? 'Extrae tareas desde tu Google Calendar o importa proyectos desde Google Sheets para empezar a medir tu tiempo.'
+                              : 'Sincroniza tu Google Calendar, registra tiempo manualmente o inicia el temporizador eligiendo un proyecto y una tarea del catálogo, o espera a que un administrador te asigne tareas.'}
                           </p>
                           <div className="pt-2 flex flex-wrap justify-center gap-2">
                             <button
@@ -1810,7 +1850,9 @@ export default function App() {
                     Proyectos
                   </h1>
                   <p className="text-xs text-slate-500">
-                    Gestiona los proyectos y clientes de tu equipo o impórtalos desde Google Sheets.
+                    {isAdminUser
+                      ? 'Gestiona los proyectos y clientes de tu equipo o impórtalos desde Google Sheets.'
+                      : 'Tus proyectos: los que tienen tareas asignadas a ti o donde has registrado horas.'}
                   </p>
                 </div>
                 {activeUser.role === 'Admin' && (
@@ -1842,18 +1884,20 @@ export default function App() {
                 )}
               </div>
 
-              {projects.length === 0 ? (
+              {visibleProjects.length === 0 ? (
                 <div className="bg-white border border-dashed border-slate-300 rounded-xl p-10 text-center space-y-3">
                   <div className="mx-auto w-11 h-11 rounded-full bg-slate-100 text-slate-500 flex items-center justify-center">
                     <Briefcase className="w-5 h-5" />
                   </div>
                   <h3 className="text-base font-semibold text-slate-900">
-                    Aún no hay proyectos creados
+                    {isAdminUser
+                      ? 'Aún no hay proyectos creados'
+                      : 'Aún no tienes proyectos asignados ni horas registradas'}
                   </h3>
                   <p className="text-xs text-slate-500 max-w-md mx-auto">
                     {activeUser.role === 'Admin'
                       ? 'Crea tu primer proyecto manualmente o impórtalos directamente desde una hoja de Google Sheets.'
-                      : 'Tu administrador aún no ha creado proyectos.'}
+                      : 'Sincroniza tu Google Calendar o registra tiempo manualmente eligiendo un proyecto del catálogo.'}
                   </p>
                   {activeUser.role === 'Admin' && (
                     <div className="flex flex-wrap justify-center gap-2 pt-1">
@@ -1885,9 +1929,9 @@ export default function App() {
                 </div>
               ) : (
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-                  {projects.map((proj) => {
+                  {visibleProjects.map((proj) => {
                     const colorSet = getColorClasses(proj.color);
-                    const projTasks = tasks.filter(
+                    const projTasks = (isAdminUser ? tasks : visibleTasks).filter(
                       (t) => t.projectId === proj.id
                     );
                     const completedTasks = projTasks.filter(
@@ -2077,13 +2121,9 @@ export default function App() {
 
               <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
                 {(['To do', 'In progress', 'Done'] as const).map((status) => {
-                  const statusTasks = tasks.filter((t) => {
-                    const matchesStatus = t.status === status;
-                    const matchesAssignee =
-                      activeUser.role === 'Admin' ||
-                      t.assignedTo === activeUser.id;
-                    return matchesStatus && matchesAssignee;
-                  });
+                  const statusTasks = visibleTasks.filter(
+                    (t) => t.status === status
+                  );
 
                   return (
                     <div
