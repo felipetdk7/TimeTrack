@@ -420,9 +420,19 @@ export const useTimeTrackStore = () => {
     await refreshFromServer();
   };
 
-  const deleteTask = async (id: string) => {
-    await api.deleteTask(id);
-    await refreshFromServer();
+  const deleteTask = async (
+    id: string
+  ): Promise<{ success: boolean; error?: string }> => {
+    try {
+      await api.deleteTask(id);
+      await refreshFromServer();
+      return { success: true };
+    } catch (e) {
+      return {
+        success: false,
+        error: e instanceof ApiError ? e.message : 'No se pudo eliminar la tarea.',
+      };
+    }
   };
 
   const addProject = async (projData: Omit<Project, 'id' | 'active'>) => {

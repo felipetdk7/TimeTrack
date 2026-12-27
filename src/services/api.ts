@@ -155,7 +155,7 @@ export const api = {
     estimatedHours?: number;
   }) => apiFetch<{ id: string; existed?: boolean }>('/api/tasks', { method: 'POST', body: JSON.stringify(data) }),
   updateTask: (id: string, data: Partial<import('../data/store').Task>) =>
-    apiFetch(`/api/admin/tasks/${id}`, {
+    apiFetch(`/api/tasks/${id}`, {
       method: 'PATCH',
       body: JSON.stringify({
         name: data.name,
@@ -165,7 +165,7 @@ export const api = {
       }),
     }),
   deleteTask: (id: string) =>
-    apiFetch(`/api/admin/tasks/${id}`, { method: 'DELETE' }),
+    apiFetch(`/api/tasks/${id}`, { method: 'DELETE' }),
   addUser: (data: {
     name: string;
     email: string;

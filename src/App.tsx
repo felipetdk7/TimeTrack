@@ -33,6 +33,7 @@ import {
   TimeEntry,
   getBogotaDateString,
   getBogotaWeekDates,
+  CalendarEvent,
 } from './data/store';
 import { api } from './services/api';
 import { extractSpreadsheetId } from './services/googleWorkspace';
@@ -120,6 +121,100 @@ const UserAvatar = ({
     </div>
   );
 };
+
+type PickerProject = { id: string; name: string; client: string; active: boolean };
+
+function ProjectSearchPicker({
+  projects,
+  value,
+  onChange,
+  placeholder = 'Proyecto…',
+}: {
+  projects: PickerProject[];
+  value: string;
+  onChange: (projectId: string) => void;
+  placeholder?: string;
+}) {
+  const selected = projects.find((p) => p.id === value) || null;
+  const labelOf = (p: PickerProject) => p.name + ' · ' + p.client;
+  const [query, setQuery] = useState('');
+  const [open, setOpen] = useState(false);
+  const normText = (v: string) =>
+    v.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase();
+  const terms = normText(query).split(/\s+/).filter(Boolean);
+  const filtered = projects
+    .filter((p) => p.active)
+    .filter((p) => {
+      const hay = normText(p.name + ' ' + p.client);
+      return terms.every((t) => hay.includes(t));
+    })
+    .slice(0, 60);
+
+  return (
+    <div className="relative w-full sm:w-72 min-w-0">
+      <input
+        type="text"
+        role="combobox"
+        aria-expanded={open}
+        value={open ? query : selected ? labelOf(selected) : ''}
+        placeholder={selected ? labelOf(selected) : placeholder + ' Buscar proyecto o cliente'}
+        onFocus={() => {
+          setQuery('');
+          setOpen(true);
+        }}
+        onChange={(e) => {
+          setQuery(e.target.value);
+          setOpen(true);
+        }}
+        onBlur={() => setTimeout(() => setOpen(false), 150)}
+        onKeyDown={(e) => {
+          if (e.key === 'Escape') setOpen(false);
+          if (e.key === 'Enter' && filtered.length > 0) {
+            e.preventDefault();
+            onChange(filtered[0].id);
+            setOpen(false);
+          }
+        }}
+        className="w-full text-xs border border-slate-200 rounded-lg px-2.5 py-1.5 bg-white text-slate-800 focus:outline-none focus:border-emerald-500"
+      />
+      {selected && !open && (
+        <button
+          type="button"
+          aria-label="Quitar proyecto"
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => onChange('')}
+          className="absolute right-1.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 text-xs px-1 cursor-pointer"
+        >
+          ×
+        </button>
+      )}
+      {open && (
+        <ul className="absolute z-30 mt-1 max-h-60 w-full min-w-[16rem] overflow-y-auto rounded-lg border border-slate-200 bg-white shadow-lg">
+          {filtered.length === 0 ? (
+            <li className="px-3 py-2 text-xs text-slate-400">Sin resultados</li>
+          ) : (
+            filtered.map((p) => (
+              <li key={p.id}>
+                <button
+                  type="button"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => {
+                    onChange(p.id);
+                    setOpen(false);
+                  }}
+                  className={'w-full text-left px-3 py-1.5 text-xs hover:bg-emerald-50 cursor-pointer ' + (p.id === value ? 'bg-emerald-50 text-emerald-800 font-semibold' : 'text-slate-700')}
+                >
+                  <span className="font-medium">{p.name}</span>
+                  <span className="text-slate-400"> · {p.client}</span>
+                </button>
+              </li>
+            ))
+          )}
+        </ul>
+      )}
+    </div>
+  );
+}
 
 export default function App() {
   const store = useTimeTrackStore();
@@ -987,6 +1082,68 @@ export default function App() {
     }
   };
 
+  // Send the user to the Calendar screen to review events: confirm matched
+  // ones and assign unmatched ones to their real project. Never creates tasks
+  // under a default project.
+  const canDeleteTask = (task: Task) => {
+    if (!activeUser) return false;
+    if (activeUser.role === 'Admin') return true;
+    return Boolean(
+      task.assignedTo &&
+        (task.assignedTo === activeUser.id || task.assignedTo === activeUser.email)
+    );
+  };
+
+  const requestDeleteTask = (task: Task) => {
+    if (!canDeleteTask(task)) {
+      showToast('error', 'Solo puedes eliminar tareas asignadas a ti.');
+      return;
+    }
+    setConfirmDialog({
+      title: 'Eliminar tarea',
+      description: '¿Seguro que deseas eliminar la tarea "' + task.name + '"? Si ya tiene tiempo registrado, se ocultará y el historial se conserva.',
+      confirmLabel: 'Eliminar tarea',
+      variant: 'danger',
+      onConfirm: () => {
+        void deleteTask(task.id).then((res) => {
+          if (!res.success) showToast('error', res.error || 'No se pudo eliminar la tarea.');
+          else showToast('success', 'Tarea eliminada.');
+        });
+      },
+    });
+  };
+
+  const reviewCalendarEvents = async () => {
+    setActiveTab('calendar');
+    if (calendarEvents.length === 0) {
+      await handleSyncNow();
+    }
+  };
+
+  const createTaskFromCalendarEvent = async (evt: CalendarEvent) => {
+    const projectId = calendarPicks[evt.id]?.projectId || evt.matchedProjectId || '';
+    if (!projectId) {
+      showToast('error', 'Selecciona un proyecto del catálogo antes de crear la tarea.');
+      return;
+    }
+    const bracketMatch = evt.title.match(/^\[([^\]]+)\]\s*(.+)$/);
+    const taskName = (bracketMatch ? bracketMatch[2] : evt.title).trim();
+    const toMins = (t: string) => {
+      const [h, m] = t.split(':').map(Number);
+      return h * 60 + m;
+    };
+    const mins = Math.max(15, toMins(evt.endTime) - toMins(evt.startTime));
+    const estimatedHours = Math.max(0.5, Number((mins / 60).toFixed(1)));
+    const res = await extractTasksFromCalendarEvents([
+      { eventId: evt.id, projectId, taskName, estimatedHours, dueDate: evt.date },
+    ]);
+    if (res.created > 0) {
+      showToast('success', 'Tarea creada y asignada a ti.');
+    } else {
+      showToast('info', 'La tarea ya existía en ese proyecto; quedó asignada a ti si no tenía responsable.');
+    }
+  };
+
   const openCalendarExtractModal = async (focusEventId?: string) => {
     let eventsSource = calendarEvents;
 
@@ -1030,8 +1187,6 @@ export default function App() {
       const [h, m] = t.split(':').map(Number);
       return h * 60 + m;
     };
-    const defaultProjId =
-      projects.find((p) => p.active)?.id || projects[0]?.id || '';
 
     const drafts = eventsSource
       .filter((e) => e.status !== 'discarded')
@@ -1053,7 +1208,7 @@ export default function App() {
             ? evt.id === focusEventId
             : !alreadyMatched,
           taskName: cleanTaskName,
-          projectId: evt.matchedProjectId || defaultProjId,
+          projectId: evt.matchedProjectId || '',
           estimatedHours: estHrs,
           date: evt.date,
           startTime: evt.startTime,
@@ -1863,7 +2018,18 @@ export default function App() {
                                   : 'Sin fecha límite'}
                               </span>
 
-                              <div>
+                              <div className="flex items-center gap-1.5">
+                                {canDeleteTask(task) && (
+                                  <button
+                                    type="button"
+                                    onClick={() => requestDeleteTask(task)}
+                                    className="p-1.5 text-slate-400 hover:text-red-600 cursor-pointer"
+                                    title="Eliminar tarea"
+                                    aria-label="Eliminar tarea"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                )}
                                 {isTimerRunningOnThis ? (
                                   <button
                                     onClick={() => setShowStopTimerModal(true)}
@@ -1906,7 +2072,7 @@ export default function App() {
                           </p>
                           <div className="pt-2 flex flex-wrap justify-center gap-2">
                             <button
-                              onClick={() => void openCalendarExtractModal()}
+                              onClick={() => void reviewCalendarEvents()}
                               disabled={isSyncing}
                               className="bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white px-4 py-2 rounded-lg text-xs font-semibold cursor-pointer inline-flex items-center gap-1.5"
                             >
@@ -2173,7 +2339,7 @@ export default function App() {
                 </div>
                 <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
                   <button
-                    onClick={() => openCalendarExtractModal()}
+                    onClick={() => void reviewCalendarEvents()}
                     className="bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 px-3.5 py-2 rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
                   >
                     <CalendarPlus className="w-3.5 h-3.5 text-emerald-600" />
@@ -2341,8 +2507,9 @@ export default function App() {
                                   )}
                                 </div>
 
-                                {activeUser.role === 'Admin' && (
+                                {(activeUser.role === 'Admin' || canDeleteTask(task)) && (
                                   <div className="flex gap-1 ml-auto">
+                                    {activeUser.role === 'Admin' && (
                                     <button
                                       onClick={() => {
                                         setEditingTask(task);
@@ -2360,24 +2527,12 @@ export default function App() {
                                     >
                                       <Edit3 className="w-3.5 h-3.5" />
                                     </button>
+                                    )}
                                     <button
-                                      onClick={() => {
-                                        setConfirmDialog({
-                                          title: 'Eliminar tarea',
-                                          description: `¿Seguro que deseas eliminar la tarea "${task.name}"?`,
-                                          confirmLabel: 'Eliminar tarea',
-                                          variant: 'danger',
-                                          onConfirm: () => {
-                                            deleteTask(task.id);
-                                            showToast(
-                                              'success',
-                                              'Tarea eliminada.'
-                                            );
-                                          },
-                                        });
-                                      }}
+                                      onClick={() => requestDeleteTask(task)}
                                       className="p-1 text-slate-400 hover:text-red-600 cursor-pointer"
                                       title="Eliminar tarea"
+                                      aria-label="Eliminar tarea"
                                     >
                                       <Trash2 className="w-3.5 h-3.5" />
                                     </button>
@@ -2695,7 +2850,7 @@ export default function App() {
                       Eventos del calendario (±7 días · América/Bogotá)
                     </h3>
 
-                    {calendarEvents.length === 0 ? (
+                    {calendarEvents.filter((e) => e.status !== 'discarded').length === 0 ? (
                       <div className="bg-white border border-dashed border-slate-300 rounded-xl p-8 text-center space-y-2">
                         <p className="text-sm font-medium text-slate-700">
                           No hay eventos sincronizados todavía.
@@ -2706,7 +2861,7 @@ export default function App() {
                       </div>
                     ) : (
                       <div className="space-y-3">
-                        {calendarEvents.map((evt) => {
+                        {calendarEvents.filter((e) => e.status !== 'discarded').map((evt) => {
                           const hasMatch = Boolean(
                             evt.matchedProjectId && evt.matchedTaskId
                           );
@@ -2716,11 +2871,20 @@ export default function App() {
                           const matchedTsk = tasks.find(
                             (t) => t.id === evt.matchedTaskId
                           );
+                          const pick = calendarPicks[evt.id];
+                          const pickedProjectId =
+                            pick?.projectId ?? evt.matchedProjectId ?? '';
+                          const pickedTaskId =
+                            pick?.taskId ?? evt.matchedTaskId ?? '';
+                          const isPending = evt.status === 'pending';
+                          const projectTasks = tasks.filter(
+                            (t) => t.projectId === pickedProjectId
+                          );
 
                           return (
                             <div
                               key={evt.id}
-                              className={`bg-white rounded-xl border p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 ${
+                              className={`bg-white rounded-xl border p-4 flex flex-col gap-2 min-w-0 ${
                                 evt.status === 'confirmed'
                                   ? 'border-emerald-200 opacity-75'
                                   : evt.status === 'discarded'
@@ -2730,10 +2894,8 @@ export default function App() {
                                   : 'border-slate-200'
                               }`}
                             >
-                              <div className="space-y-1">
-                                <div className="flex items-center gap-2 text-xs text-slate-500">
-                                  <span
-                                    className={`font-semibold ${
+                              <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500">
+                                <span className={`font-semibold whitespace-nowrap ${
                                       evt.status === 'confirmed'
                                         ? 'text-emerald-700'
                                         : evt.status === 'discarded'
@@ -2741,177 +2903,145 @@ export default function App() {
                                         : hasMatch
                                         ? 'text-amber-700'
                                         : 'text-slate-500'
-                                    }`}
-                                  >
-                                    {evt.status === 'confirmed'
-                                      ? '✓ Registrado'
-                                      : evt.status === 'discarded'
-                                      ? 'Descartado'
-                                      : hasMatch
-                                      ? 'Sugerencia lista'
-                                      : 'Sin coincidencia'}
-                                  </span>
-                                  <span aria-hidden="true">·</span>
-                                  <span className="font-mono tabular-nums">
-                                    {evt.date} · {evt.startTime} - {evt.endTime}
-                                  </span>
-                                </div>
-
-                                <h4 className="text-sm font-bold text-slate-900">
+                                    }`}>
+                                  {evt.status === 'confirmed'
+                                    ? '✓ Registrado'
+                                    : evt.status === 'discarded'
+                                    ? 'Descartado'
+                                    : hasMatch
+                                    ? 'Sugerencia lista'
+                                    : pickedProjectId
+                                    ? 'Proyecto elegido'
+                                    : 'Sin coincidencia'}
+                                </span>
+                                <span aria-hidden="true">·</span>
+                                <span className="font-mono tabular-nums whitespace-nowrap">
+                                  {evt.date} · {evt.startTime} - {evt.endTime}
+                                </span>
+                                <h4 className="text-sm font-bold text-slate-900 break-words min-w-0">
                                   {evt.title}
                                 </h4>
-
-                                {hasMatch && evt.status === 'pending' && (
-                                  <p className="text-xs text-slate-600">
-                                    Coincidencia:{' '}
-                                    <span className="font-semibold">
-                                      {matchedProj?.name}
-                                    </span>{' '}
-                                    / {matchedTsk?.name}
-                                  </p>
-                                )}
                               </div>
+                              {hasMatch && isPending && (
+                                <p className="text-xs text-slate-600">
+                                  Coincidencia:{' '}
+                                  <span className="font-semibold">
+                                    {matchedProj?.name}
+                                  </span>{' '}
+                                  / {matchedTsk?.name}
+                                </p>
+                              )}
 
-                              <div className="flex flex-wrap items-center gap-2 shrink-0 self-end sm:self-center">
-                                {evt.status === 'pending' && (
-                                  <>
-                                    {hasMatch ? (
-                                      <button
-                                        onClick={async () => {
-                                          const res =
-                                            await confirmCalendarSuggestion(
-                                              evt.id
-                                            );
-                                          if (!res.success && res.error) {
-                                            showToast('error', res.error);
-                                          } else {
-                                            showToast(
-                                              'success',
-                                              'Evento registrado como entrada de tiempo.'
-                                            );
-                                          }
-                                        }}
-                                        className="bg-emerald-600 hover:bg-emerald-700 text-white px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer flex items-center gap-1"
+                              {isPending && (
+                                <div className="flex flex-wrap items-center gap-2 pt-1">
+                                  {!hasMatch && (
+                                    <>
+                                      <ProjectSearchPicker
+                                        projects={projects}
+                                        value={pickedProjectId}
+                                        onChange={(projectId) =>
+                                          setCalendarPicks((prev) => ({
+                                            ...prev,
+                                            [evt.id]: { projectId, taskId: '' },
+                                          }))
+                                        }
+                                      />
+                                      <select
+                                        value={pickedTaskId}
+                                        disabled={!pickedProjectId}
+                                        onChange={(e) =>
+                                          setCalendarPicks((prev) => ({
+                                            ...prev,
+                                            [evt.id]: {
+                                              projectId: pickedProjectId,
+                                              taskId: e.target.value,
+                                            },
+                                          }))
+                                        }
+                                        className="w-full sm:w-56 min-w-0 text-xs border border-slate-200 rounded-lg px-2 py-1.5 bg-white disabled:bg-slate-50 disabled:text-slate-400"
                                       >
-                                        <Check className="w-3.5 h-3.5" />
-                                        Confirmar
-                                      </button>
-                                    ) : (
-                                      <div className="flex flex-col sm:flex-row items-end gap-2 w-full sm:w-auto">
-                                        <select
-                                          value={
-                                            calendarPicks[evt.id]?.projectId ||
-                                            evt.matchedProjectId ||
-                                            ''
-                                          }
-                                          onChange={(e) => {
-                                            const projectId = e.target.value;
-                                            const firstTask = tasks.find(
-                                              (t) => t.projectId === projectId
+                                        <option value="">
+                                          {pickedProjectId
+                                            ? projectTasks.length > 0
+                                              ? 'Tarea…'
+                                              : 'Sin tareas: usa Crear tarea'
+                                            : 'Elige un proyecto primero'}
+                                        </option>
+                                        {projectTasks.map((t) => (
+                                          <option key={t.id} value={t.id}>
+                                            {t.name}
+                                          </option>
+                                        ))}
+                                      </select>
+                                    </>
+                                  )}
+                                  <div className="flex flex-wrap items-center gap-2 sm:ml-auto">
+                                    <button
+                                      disabled={
+                                        hasMatch
+                                          ? false
+                                          : !pickedProjectId || !pickedTaskId
+                                      }
+                                      title={
+                                        !hasMatch && (!pickedProjectId || !pickedTaskId)
+                                          ? 'Selecciona proyecto y tarea para confirmar'
+                                          : undefined
+                                      }
+                                      onClick={async () => {
+                                        const res = hasMatch
+                                          ? await confirmCalendarSuggestion(evt.id)
+                                          : await confirmCalendarSuggestion(
+                                              evt.id,
+                                              undefined,
+                                              pickedProjectId,
+                                              pickedTaskId
                                             );
-                                            setCalendarPicks((prev) => ({
-                                              ...prev,
-                                              [evt.id]: {
-                                                projectId,
-                                                taskId: firstTask?.id || '',
-                                              },
-                                            }));
-                                          }}
-                                          className="text-xs border border-slate-200 rounded-lg px-2 py-1.5 bg-white min-w-[140px]"
-                                        >
-                                          <option value="">Proyecto…</option>
-                                          {projects
-                                            .filter((p) => p.active)
-                                            .map((p) => (
-                                              <option key={p.id} value={p.id}>
-                                                {p.name}
-                                              </option>
-                                            ))}
-                                        </select>
-                                        <select
-                                          value={
-                                            calendarPicks[evt.id]?.taskId ||
-                                            evt.matchedTaskId ||
-                                            ''
-                                          }
-                                          onChange={(e) => {
-                                            const projectId =
-                                              calendarPicks[evt.id]?.projectId ||
-                                              evt.matchedProjectId ||
-                                              '';
-                                            setCalendarPicks((prev) => ({
-                                              ...prev,
-                                              [evt.id]: {
-                                                projectId,
-                                                taskId: e.target.value,
-                                              },
-                                            }));
-                                          }}
-                                          className="text-xs border border-slate-200 rounded-lg px-2 py-1.5 bg-white min-w-[140px]"
-                                        >
-                                          <option value="">Tarea…</option>
-                                          {tasks
-                                            .filter(
-                                              (t) =>
-                                                t.projectId ===
-                                                (calendarPicks[evt.id]
-                                                  ?.projectId ||
-                                                  evt.matchedProjectId)
-                                            )
-                                            .map((t) => (
-                                              <option key={t.id} value={t.id}>
-                                                {t.name}
-                                              </option>
-                                            ))}
-                                        </select>
-                                        <button
-                                          onClick={async () => {
-                                            const pick = calendarPicks[evt.id];
-                                            const res =
-                                              await confirmCalendarSuggestion(
-                                                evt.id,
-                                                undefined,
-                                                pick?.projectId ||
-                                                  evt.matchedProjectId,
-                                                pick?.taskId ||
-                                                  evt.matchedTaskId
-                                              );
-                                            if (!res.success && res.error) {
-                                              showToast('error', res.error);
-                                            } else {
-                                              showToast(
-                                                'success',
-                                                'Evento registrado.'
-                                              );
-                                            }
-                                          }}
-                                          className="bg-emerald-600 hover:bg-emerald-700 text-white px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer flex items-center gap-1"
-                                        >
-                                          <Check className="w-3.5 h-3.5" />
-                                          Confirmar
-                                        </button>
-                                        <button
-                                          onClick={() =>
-                                            openCalendarExtractModal(evt.id)
-                                          }
-                                          className="bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer flex items-center gap-1"
-                                        >
-                                          <CalendarPlus className="w-3.5 h-3.5" />
-                                          Crear tarea
-                                        </button>
-                                      </div>
+                                        if (!res.success && res.error) {
+                                          showToast('error', res.error);
+                                        } else {
+                                          showToast(
+                                            'success',
+                                            'Evento registrado como entrada de tiempo.'
+                                          );
+                                        }
+                                      }}
+                                      className="bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed text-white px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer flex items-center gap-1"
+                                    >
+                                      <Check className="w-3.5 h-3.5" />
+                                      Confirmar
+                                    </button>
+                                    {!hasMatch && (
+                                      <button
+                                        disabled={!pickedProjectId}
+                                        title={
+                                          !pickedProjectId
+                                            ? 'Selecciona un proyecto del catálogo para crear la tarea'
+                                            : undefined
+                                        }
+                                        onClick={() => void createTaskFromCalendarEvent(evt)}
+                                        className="bg-emerald-50 hover:bg-emerald-100 disabled:opacity-50 disabled:cursor-not-allowed text-emerald-700 border border-emerald-200 px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer flex items-center gap-1"
+                                      >
+                                        <CalendarPlus className="w-3.5 h-3.5" />
+                                        Crear tarea
+                                      </button>
                                     )}
                                     <button
                                       onClick={() =>
                                         discardCalendarSuggestion(evt.id)
                                       }
-                                      className="bg-white hover:bg-slate-50 text-slate-500 border border-slate-200 px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer"
+                                      className="bg-white hover:bg-slate-50 text-slate-500 border border-slate-200 px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer inline-flex items-center gap-1"
                                     >
+                                      <Trash2 className="w-3.5 h-3.5" />
                                       Descartar
                                     </button>
-                                  </>
-                                )}
-                              </div>
+                                  </div>
+                                </div>
+                              )}
+                              {isPending && !hasMatch && !pickedProjectId && (
+                                <p className="text-[11px] text-slate-400">
+                                  Sin proyecto sugerido. Busca y elige el proyecto real del catálogo para confirmar o crear la tarea.
+                                </p>
+                              )}
                             </div>
                           );
                         })}
@@ -4445,6 +4575,7 @@ export default function App() {
                             }}
                             className="sm:col-span-4 bg-white border border-slate-200 px-2.5 py-1.5 rounded-md text-xs text-slate-700"
                           >
+                            <option value="">Selecciona un proyecto…</option>
                             {projects.map((p) => (
                               <option key={p.id} value={p.id}>
                                 {p.name}
@@ -4494,8 +4625,15 @@ export default function App() {
                   calExtractDrafts.filter((d) => d.selected).length === 0
                 }
                 onClick={async () => {
-                  const selectedItems = calExtractDrafts
-                    .filter((d) => d.selected)
+                  const selectedDrafts = calExtractDrafts.filter((d) => d.selected);
+                  if (selectedDrafts.some((d) => !d.projectId)) {
+                    showToast(
+                      'error',
+                      'Selecciona un proyecto del catálogo para cada evento marcado.'
+                    );
+                    return;
+                  }
+                  const selectedItems = selectedDrafts
                     .map((d) => ({
                       eventId: d.eventId,
                       projectId: d.projectId,

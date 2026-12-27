@@ -281,6 +281,23 @@ calendarRoutes.post('/tasks', requireAuth, async (c) => {
   )
     .bind(body.projectId, name)
     .first<{ id: string }>();
+  const inactive = existing
+    ? null
+    : await c.env.DB.prepare(
+        'SELECT id FROM tasks WHERE project_id = ? AND lower(name) = lower(?) AND active = 0'
+      )
+        .bind(body.projectId, name)
+        .first<{ id: string }>();
+  if (inactive) {
+    const assignee = role === 'admin' ? body.assigneeId || userId : userId;
+    await c.env.DB.prepare(
+      'UPDATE tasks SET active = 1, assignee_id = ? WHERE id = ?'
+    )
+      .bind(assignee, inactive.id)
+      .run();
+    return c.json({ id: inactive.id, existed: false });
+  }
+
   if (existing) {
     // Make an existing unassigned catalog task visible to the user who extracted it.
     await c.env.DB.prepare(
@@ -300,4 +317,38 @@ calendarRoutes.post('/tasks', requireAuth, async (c) => {
     .bind(id, body.projectId, name, body.status || 'To do', assignee, body.estimatedHours ?? 8)
     .run();
   return c.json({ id, existed: false });
+});
+
+calendarRoutes.delete('/tasks/:id', requireAuth, async (c) => {
+  const userId = c.get('userId');
+  const role = c.get('userRole');
+  const id = c.req.param('id');
+  const task = await c.env.DB.prepare(
+    'SELECT id, assignee_id, active FROM tasks WHERE id = ?'
+  )
+    .bind(id)
+    .first<{ id: string; assignee_id: string | null; active: number }>();
+  if (!task || task.active !== 1) {
+    return c.json({ error: 'Tarea no encontrada.' }, 404);
+  }
+  if (role !== 'admin' && task.assignee_id !== userId) {
+    return c.json(
+      { error: 'Solo puedes eliminar tareas asignadas a ti.' },
+      403
+    );
+  }
+
+  const refs = await c.env.DB.prepare(
+    'SELECT (SELECT COUNT(*) FROM time_entries WHERE task_id = ?) AS entries, (SELECT COUNT(*) FROM calendar_rules WHERE task_id = ?) AS rules'
+  )
+    .bind(id, id)
+    .first<{ entries: number; rules: number }>();
+  const referenced = (refs?.entries || 0) + (refs?.rules || 0) > 0;
+  if (referenced) {
+    // Keep time history and rules intact: hide the task instead of breaking foreign keys.
+    await c.env.DB.prepare('UPDATE tasks SET active = 0 WHERE id = ?').bind(id).run();
+    return c.json({ ok: true, mode: 'archived' });
+  }
+  await c.env.DB.prepare('DELETE FROM tasks WHERE id = ?').bind(id).run();
+  return c.json({ ok: true, mode: 'deleted' });
 });

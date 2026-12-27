@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import {
   matchEventToCatalog,
   parseCalendarTitle,
@@ -54,6 +55,68 @@ const m2 = matchEventToCatalog(
   clients
 );
 assert(m2.taskId === 't2', 'match CLIENTE - Tarea');
+
+
+// --- Prefix matching against a TIF-like catalog ---
+const tifClients = [
+  { id: 'cALT', name: 'ALT - ALTURA CARAVANS' },
+  { id: 'cRM', name: 'RM - RELATIONSHIP MATTERS' },
+  { id: 'cBML', name: 'BML - BESPOKE MODULAR LIVING' },
+  { id: 'cIOA', name: 'IOA - INSTITUTE OF THE AMERICAS' },
+  { id: 'cIOALJ', name: 'IOA - LAJOLLA' },
+  { id: 'cCAP', name: 'CAP - CAPRINA' },
+];
+const tifProjects = [
+  { id: 'altav', name: 'ALT - AV', clientId: 'cALT' },
+  { id: 'rmhub', name: 'RM - HUB MEETING', clientId: 'cRM' },
+  { id: 'rmweb', name: 'RM - WEB', clientId: 'cRM' },
+  { id: 'bmlweb', name: 'BML - Web', clientId: 'cBML' },
+  { id: 'bmldesign', name: 'BML - Design', clientId: 'cBML' },
+  { id: 'ioadesign', name: 'IOA - DESIGN', clientId: 'cIOA' },
+  { id: 'ioalj', name: 'IOA - LAJOLLA - DIGITAL GROWTH', clientId: 'cIOALJ' },
+  { id: 'capemails', name: 'CAP - EMAILS', clientId: 'cCAP' },
+];
+const tifTasks = [
+  { id: 'rmwebabout', name: 'Publicar About Us', projectId: 'rmweb' },
+];
+const tm = (title: string) =>
+  matchEventToCatalog(title, tifProjects, tifTasks, tifClients);
+
+let m = tm('RM - Publicar About Us');
+assert(m.projectId === 'rmweb' && m.taskId === 'rmwebabout', 'RM prefix + existing task picks that project');
+m = tm('RM - Otra cosa nueva');
+assert(!m.projectId, 'RM prefix with several projects and no task stays blank');
+m = tm('BML - Conexión Merchant');
+assert(!m.projectId, 'BML prefix with several projects stays blank');
+m = tm('Bespoke Modular - Cotizaciones fix');
+assert(!m.projectId, 'Bespoke Modular client name with several projects stays blank');
+m = tm('IOA / RM - Correo solicitudes');
+assert(!m.projectId, 'multi-client prefix stays blank');
+m = tm('Todos los clientes - Revisión sitios en vivo y correo');
+assert(!m.projectId, 'Todos los clientes stays blank');
+m = tm('Validaciones SEO (conexiones y accesos)');
+assert(!m.projectId, 'title without prefix stays blank');
+m = tm('CAP - EMAILS');
+assert(m.projectId === 'capemails', 'exact project name matches');
+m = tm('CAP - Facturas');
+assert(m.projectId === 'capemails', 'client with a single project preselects it');
+m = tm('[BML - Web] Ajustes');
+assert(m.projectId === 'bmlweb', 'bracket exact project matches');
+m = tm('FLW - QF auditoría');
+assert(!m.projectId, 'unknown prefix stays blank');
+for (const title of ['RM - Otra cosa nueva', 'BML - Conexión Merchant', 'Todos los clientes - x', 'Validaciones SEO']) {
+  assert(tm(title).projectId !== 'altav', 'never falls back to first project: ' + title);
+}
+
+// --- No projects[0] fallback in Calendar UI ---
+const appSource = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
+assert(!/defaultProjId/.test(appSource), 'extract drafts have no default project');
+assert(!/matchedProjectId \|\| defaultProjId/.test(appSource), 'unmatched events are not assigned a default project');
+const extractStart = appSource.indexOf('const openCalendarExtractModal');
+const extractEnd = appSource.indexOf('const getFilteredEntries');
+const extractBody = appSource.slice(extractStart, extractEnd);
+assert(!/projects\[0\]/.test(extractBody), 'extract modal never falls back to projects[0]');
+assert(/projectId: evt\.matchedProjectId \|\| ''/.test(extractBody), 'unmatched extract drafts keep project blank');
 
 if (process.exitCode) {
   console.error('\nCalendar parser tests failed.');
