@@ -73,9 +73,28 @@ async function loadCatalog(db: D1Database) {
 
 calendarRoutes.get('/calendar/suggestions', requireAuth, async (c) => {
   const userId = c.get('userId');
-  const token = await getValidAccessToken(c.env, c.env.DB, userId);
+  let token: string | null = null;
+  try {
+    token = await getValidAccessToken(c.env, c.env.DB, userId);
+  } catch {
+    return c.json(
+      {
+        error:
+          'Tu autorización de Google Calendar expiró o fue revocada. Vuelve a conectar Google Calendar.',
+        needsGoogleAuth: true,
+      },
+      401
+    );
+  }
   if (!token) {
-    return c.json({ error: 'Conecta Google Calendar (inicia sesión con Google).' }, 400);
+    return c.json(
+      {
+        error:
+          'Google Calendar no está autorizado para tu sesión. Conecta Google Calendar para continuar.',
+        needsGoogleAuth: true,
+      },
+      401
+    );
   }
 
   const minDate = bogotaDateString(-7);
@@ -83,7 +102,28 @@ calendarRoutes.get('/calendar/suggestions', requireAuth, async (c) => {
   const timeMin = `${minDate}T00:00:00-05:00`;
   const timeMax = `${maxDate}T23:59:59-05:00`;
 
-  const events = await fetchCalendarEvents(token, timeMin, timeMax);
+  let events: Awaited<ReturnType<typeof fetchCalendarEvents>>;
+  try {
+    events = await fetchCalendarEvents(token, timeMin, timeMax);
+  } catch (e) {
+    const status = (e as { status?: number }).status;
+    if (status === 401 || status === 403) {
+      return c.json(
+        {
+          error:
+            'Google rechazó el acceso a tu Calendar (permiso faltante o vencido). Vuelve a conectar Google Calendar.',
+          needsGoogleAuth: true,
+        },
+        403
+      );
+    }
+    return c.json(
+      {
+        error: `No se pudo leer Google Calendar${status ? ` (error ${status})` : ''}. Intenta de nuevo en unos minutos.`,
+      },
+      502
+    );
+  }
   const catalog = await loadCatalog(c.env.DB);
 
   const imported = await c.env.DB.prepare(
@@ -214,4 +254,50 @@ calendarRoutes.post('/calendar/confirm', requireAuth, async (c) => {
   return c.json({
     entry: row ? mapEntry(row as Parameters<typeof mapEntry>[0]) : null,
   });
+});
+calendarRoutes.post('/tasks', requireAuth, async (c) => {
+  const userId = c.get('userId');
+  const role = c.get('userRole');
+  const body = await c.req.json<{
+    projectId?: string;
+    name?: string;
+    status?: string;
+    assigneeId?: string;
+    estimatedHours?: number;
+  }>();
+  const name = (body.name || '').trim();
+  if (!body.projectId || !name) {
+    return c.json({ error: 'Proyecto y nombre de tarea son obligatorios.' }, 400);
+  }
+  const project = await c.env.DB.prepare(
+    'SELECT id FROM projects WHERE id = ? AND active = 1'
+  )
+    .bind(body.projectId)
+    .first();
+  if (!project) return c.json({ error: 'Proyecto no encontrado.' }, 404);
+
+  const existing = await c.env.DB.prepare(
+    'SELECT id FROM tasks WHERE project_id = ? AND lower(name) = lower(?) AND active = 1'
+  )
+    .bind(body.projectId, name)
+    .first<{ id: string }>();
+  if (existing) {
+    // Make an existing unassigned catalog task visible to the user who extracted it.
+    await c.env.DB.prepare(
+      'UPDATE tasks SET assignee_id = ? WHERE id = ? AND assignee_id IS NULL'
+    )
+      .bind(role === 'admin' ? body.assigneeId || userId : userId, existing.id)
+      .run();
+    return c.json({ id: existing.id, existed: true });
+  }
+
+  const assignee = role === 'admin' ? body.assigneeId || userId : userId;
+  const id = 'task-' + crypto.randomUUID();
+  await c.env.DB.prepare(
+    `INSERT INTO tasks (id, project_id, name, status, assignee_id, estimated_hours, active)
+     VALUES (?, ?, ?, ?, ?, ?, 1)`
+  )
+    .bind(id, body.projectId, name, body.status || 'To do', assignee, body.estimatedHours ?? 8)
+    .run();
+  return c.json({ id, existed: false });
 });

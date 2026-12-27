@@ -315,6 +315,12 @@ export const useTimeTrackStore = () => {
   }> => {
     try {
       const res = await api.calendarSuggestions();
+      if (!Array.isArray(res.events)) {
+        return {
+          success: false,
+          error: 'Respuesta inesperada del servidor al sincronizar calendario.',
+        };
+      }
       const discarded = new Set(discardedCalIds);
       const logged = new Set(
         entries.map((e) => e.calendarEventId).filter(Boolean) as string[]
@@ -331,7 +337,10 @@ export const useTimeTrackStore = () => {
       return { success: true, count: events.length, events };
     } catch (e) {
       const msg = e instanceof ApiError ? e.message : 'Error de sincronización';
-      if (msg.includes('Google')) {
+      if (
+        (e instanceof ApiError && (e.needsGoogleAuth || e.status === 401)) ||
+        msg.includes('Google')
+      ) {
         return { success: false, authExpired: true, error: msg };
       }
       return { success: false, error: msg };
@@ -548,12 +557,18 @@ export const useTimeTrackStore = () => {
         skipped++;
         continue;
       }
-      await api.addTask({
-        projectId: sel.projectId,
-        name: sel.taskName.trim(),
-        estimatedHours: sel.estimatedHours,
-      });
-      created++;
+      try {
+        const res = await api.addTask({
+          projectId: sel.projectId,
+          name: sel.taskName.trim(),
+          estimatedHours: sel.estimatedHours,
+          assigneeId: activeUser?.id,
+        });
+        if (res?.existed) skipped++;
+        else created++;
+      } catch {
+        skipped++;
+      }
     }
     if (created > 0) await refreshFromServer();
     return { created, skipped };

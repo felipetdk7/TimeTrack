@@ -1,7 +1,8 @@
 export class ApiError extends Error {
   constructor(
     message: string,
-    public status: number
+    public status: number,
+    public needsGoogleAuth = false
   ) {
     super(message);
     this.name = 'ApiError';
@@ -30,7 +31,11 @@ export async function apiFetch<T>(
     const body = await parseJson<{ error?: string }>(res).catch(
       () => ({}) as { error?: string }
     );
-    throw new ApiError(body.error || res.statusText, res.status);
+    throw new ApiError(
+        body.error || res.statusText,
+        res.status,
+        Boolean((body as { needsGoogleAuth?: boolean }).needsGoogleAuth)
+      );
   }
   return parseJson<T>(res);
 }
@@ -148,7 +153,7 @@ export const api = {
     status?: string;
     assigneeId?: string;
     estimatedHours?: number;
-  }) => apiFetch('/api/admin/tasks', { method: 'POST', body: JSON.stringify(data) }),
+  }) => apiFetch<{ id: string; existed?: boolean }>('/api/tasks', { method: 'POST', body: JSON.stringify(data) }),
   updateTask: (id: string, data: Partial<import('../data/store').Task>) =>
     apiFetch(`/api/admin/tasks/${id}`, {
       method: 'PATCH',
@@ -177,7 +182,7 @@ export const api = {
     apiFetch<{
       events: import('../data/store').CalendarEvent[];
       syncedAt: string;
-    }>('/api/calendar/suggestions'),
+    } & { needsGoogleAuth?: boolean }>('/api/calendar/suggestions'),
   confirmCalendar: (payload: {
     eventId: string;
     projectId: string;

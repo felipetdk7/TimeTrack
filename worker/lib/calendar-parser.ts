@@ -18,10 +18,13 @@ export type ParsedCalendarTitle =
   | { kind: 'dash'; clientName: string; taskName: string };
 
 const SKIP_TITLE_PATTERNS = [
-  /^lunch$/i,
-  /^out of office$/i,
-  /^festivo$/i,
   /^\[?\s*lunch\s*\]?$/i,
+  /^almuerzo$/i,
+  /\bout of (the )?office\b/i,
+  /^ooo\b/i,
+  /^fuera de (la )?oficina$/i,
+  /\bfestivos?\b/i,
+  /\bholiday\b/i,
 ];
 
 export function shouldSkipCalendarTitle(title: string): boolean {

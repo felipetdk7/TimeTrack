@@ -150,7 +150,9 @@ export async function fetchCalendarEvents(
     { headers: { Authorization: `Bearer ${accessToken}` } }
   );
   if (!res.ok) {
-    throw new Error(`Calendar API error: ${res.status}`);
+    throw Object.assign(new Error(`Calendar API error: ${res.status}`), {
+      status: res.status,
+    });
   }
   const data = (await res.json()) as {
     items?: Array<{

@@ -244,6 +244,11 @@ export default function App() {
 
   // Sync state
   const [isSyncing, setIsSyncing] = useState(false);
+  const [calendarNotice, setCalendarNotice] = useState<{
+    type: 'error' | 'success' | 'info';
+    text: string;
+    needsGoogleAuth?: boolean;
+  } | null>(null);
 
   // Import Projects from Google Sheets Modal State
   const [showSheetsImportModal, setShowSheetsImportModal] = useState(false);
@@ -745,25 +750,46 @@ export default function App() {
   };
 
   // Real Google Calendar Sync Handler
-  const handleSyncNow = async () => {
+  const handleSyncNow = async (): Promise<boolean> => {
     setIsSyncing(true);
-    const syncRes = await syncGoogleCalendar();
-    setIsSyncing(false);
+    setCalendarNotice({ type: 'info', text: 'Sincronizando con Google Calendar...' });
+    let syncRes: Awaited<ReturnType<typeof syncGoogleCalendar>>;
+    try {
+      syncRes = await syncGoogleCalendar();
+    } catch (e) {
+      syncRes = {
+        success: false,
+        error: e instanceof Error ? e.message : 'Error al sincronizar calendario.',
+      };
+    } finally {
+      setIsSyncing(false);
+    }
 
     if (syncRes.authExpired) {
-      showToast('error', syncRes.error || 'Reinicia sesión con Google.');
-      return;
+      const text =
+        syncRes.error ||
+        'Google Calendar no está autorizado. Conecta Google Calendar para continuar.';
+      setCalendarNotice({ type: 'error', text, needsGoogleAuth: true });
+      showToast('error', text);
+      return false;
     }
 
     if (!syncRes.success) {
-      showToast('error', syncRes.error || 'Error al sincronizar calendario.');
-      return;
+      const text = syncRes.error || 'Error al sincronizar calendario.';
+      setCalendarNotice({ type: 'error', text });
+      showToast('error', text);
+      return false;
     }
 
-    showToast(
-      'success',
-      `Calendario sincronizado (${syncRes.count ?? 0} eventos encontrados).`
-    );
+    const text = `Calendario sincronizado (${syncRes.count ?? 0} eventos encontrados).`;
+    setCalendarNotice({ type: 'success', text });
+    showToast('success', text);
+    return true;
+  };
+
+  const connectGoogleCalendar = () => {
+    setIsLoggingIn(true);
+    window.location.href = '/api/auth/google';
   };
 
   // Parse Projects (and optional Tasks) from Google Sheets rows
@@ -966,16 +992,39 @@ export default function App() {
 
     if (eventsSource.length === 0) {
       setIsSyncing(true);
-      const syncRes = await syncGoogleCalendar();
-      setIsSyncing(false);
+      setCalendarNotice({ type: 'info', text: 'Buscando eventos en tu Google Calendar...' });
+      let syncRes: Awaited<ReturnType<typeof syncGoogleCalendar>>;
+      try {
+        syncRes = await syncGoogleCalendar();
+      } catch (e) {
+        syncRes = {
+          success: false,
+          error: e instanceof Error ? e.message : 'No se pudo sincronizar calendario.',
+        };
+      } finally {
+        setIsSyncing(false);
+      }
       if (!syncRes.success) {
-        showToast('error', syncRes.error || 'No se pudo sincronizar calendario.');
+        const text = syncRes.error || 'No se pudo sincronizar calendario.';
+        setCalendarNotice({
+          type: 'error',
+          text,
+          needsGoogleAuth: Boolean(syncRes.authExpired),
+        });
+        showToast('error', text);
+        setActiveTab('calendar');
         return;
       }
       if ('events' in syncRes && syncRes.events?.length) {
         eventsSource = syncRes.events;
       }
+      setCalendarNotice({
+        type: 'success',
+        text: `Calendario sincronizado (${eventsSource.length} eventos encontrados).`,
+      });
     }
+
+    setActiveTab('calendar');
 
     const toMins = (t: string) => {
       const [h, m] = t.split(':').map(Number);
@@ -1567,6 +1616,31 @@ export default function App() {
 
         {/* MAIN DISPLAY CONTENT AREA */}
         <main className="flex-1 p-4 sm:p-6 lg:p-8 overflow-y-auto max-w-7xl mx-auto w-full pb-20 md:pb-8">
+          {calendarNotice && (
+            <div
+              role="status"
+              className={`rounded-xl border px-4 py-3 text-xs font-medium flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 ${
+                calendarNotice.type === 'error'
+                  ? 'bg-red-50 border-red-200 text-red-800'
+                  : calendarNotice.type === 'success'
+                  ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                  : 'bg-slate-50 border-slate-200 text-slate-700'
+              }`}
+            >
+              <span>{calendarNotice.text}</span>
+              {calendarNotice.needsGoogleAuth && (
+                <button
+                  type="button"
+                  onClick={connectGoogleCalendar}
+                  disabled={isLoggingIn}
+                  className="bg-slate-900 hover:bg-slate-800 text-white px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer self-start sm:self-auto"
+                >
+                  Conectar Google Calendar
+                </button>
+              )}
+            </div>
+          )}
+
           {/* TAB 1: MI SEMANA */}
           {activeTab === 'week' && (
             <div className="space-y-6">
@@ -1663,7 +1737,9 @@ export default function App() {
                     </span>
                     <div>
                       <h4 className="text-sm font-semibold text-slate-900">
-                        Conecta tu Google Calendar para sincronizar eventos
+                        {lastCalendarSync
+                          ? 'Google Calendar sincronizado'
+                          : 'Conecta tu Google Calendar para sincronizar eventos'}
                       </h4>
                       <p className="text-xs text-slate-500 mt-0.5">
                         Autoriza tu sesión actual para leer los eventos de tu calendario y generar sugerencias de tiempo.
@@ -1671,16 +1747,29 @@ export default function App() {
                     </div>
                   </div>
                   <button
-                    onClick={handleSyncNow}
+                    onClick={() => {
+                      if (calendarNotice?.needsGoogleAuth) {
+                        connectGoogleCalendar();
+                        return;
+                      }
+                      void handleSyncNow().then((ok) => {
+                        if (ok) setActiveTab('calendar');
+                      });
+                    }}
                     disabled={isLoggingIn || isSyncing}
-                    className="bg-emerald-600 hover:bg-emerald-700 text-white px-4 py-2 rounded-lg text-xs font-semibold whitespace-nowrap self-start sm:self-center transition-colors cursor-pointer"
+                    className="bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white px-4 py-2 rounded-lg text-xs font-semibold whitespace-nowrap self-start sm:self-center transition-colors cursor-pointer"
                   >
                     {isLoggingIn || isSyncing
                       ? 'Conectando...'
+                      : calendarNotice?.needsGoogleAuth
+                      ? 'Conectar Google Calendar'
+                      : lastCalendarSync
+                      ? 'Sincronizar ahora'
                       : 'Conectar y sincronizar'}
                   </button>
                 </div>
               )}
+
 
               {isCalendarConnected && pendingSuggestionsCount > 0 && (
                 <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
@@ -1817,11 +1906,12 @@ export default function App() {
                           </p>
                           <div className="pt-2 flex flex-wrap justify-center gap-2">
                             <button
-                              onClick={() => openCalendarExtractModal()}
-                              className="bg-emerald-600 hover:bg-emerald-700 text-white px-4 py-2 rounded-lg text-xs font-semibold cursor-pointer inline-flex items-center gap-1.5"
+                              onClick={() => void openCalendarExtractModal()}
+                              disabled={isSyncing}
+                              className="bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white px-4 py-2 rounded-lg text-xs font-semibold cursor-pointer inline-flex items-center gap-1.5"
                             >
                               <CalendarPlus className="w-3.5 h-3.5" />
-                              Extraer tareas de Calendar
+                              {isSyncing ? 'Buscando eventos...' : 'Extraer tareas de Calendar'}
                             </button>
                             {activeUser.role === 'Admin' && (
                               <button
