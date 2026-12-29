@@ -3,6 +3,7 @@ import type { D1Database } from '@cloudflare/workers-types';
 export async function getSettings(db: D1Database): Promise<{
   lockDays: number;
   companyDomain: string;
+  weeklyGoalHours: number;
 }> {
   const rows = await db
     .prepare('SELECT key, value FROM app_settings')
@@ -11,6 +12,9 @@ export async function getSettings(db: D1Database): Promise<{
   return {
     lockDays: parseInt(map.get('lockDays') || '5', 10) || 5,
     companyDomain: map.get('allowedDomain') || '',
+    weeklyGoalHours: map.has('weeklyGoalHours') && Number.isFinite(Number(map.get('weeklyGoalHours')))
+      ? Number(map.get('weeklyGoalHours'))
+      : 43,
   };
 }
 

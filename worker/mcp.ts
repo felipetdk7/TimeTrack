@@ -1,6 +1,7 @@
 import type { D1Database } from '@cloudflare/workers-types';
 import type { Env } from './env';
-import { loadUserLock, mcpPeriodStatus } from './lib/unlocks';
+import { loadActiveUnlocks, loadUserLock, mcpPeriodStatus } from './lib/unlocks';
+import { dateDiff } from '../src/data/periods';
 import { legacyEvent, loadLegacyEntries, matchLegacyEntries, type LegacyEvent, type LegacyMatch } from './lib/calendar-legacy';
 import { hashToken, randomId } from './lib/crypto';
 import { matchEventToCatalog, shouldSkipCalendarTitle } from './lib/calendar-parser';
@@ -23,6 +24,7 @@ import {
   writeEntryWithTask,
 } from './lib/entry-tasks';
 import { fetchCalendarEvents, getValidAccessToken } from './lib/google';
+import { fetchCalendarEventById } from './lib/google-timesheet';
 import {
   bogotaDateFromIso,
   bogotaDateString,
@@ -123,6 +125,8 @@ const TOOLS = [
         },
         days_back: { type: 'integer', minimum: 0, maximum: 31, default: 7 },
         days_ahead: { type: 'integer', minimum: 0, maximum: 31, default: 7 },
+        date_from: { type: 'string', description: 'Opcional. YYYY-MM-DD, inicio de un rango adicional donde buscar los eventos.' },
+        date_to: { type: 'string', description: 'Opcional. YYYY-MM-DD, fin del rango adicional (máximo 62 días).' },
         dry_run: { type: 'boolean', default: false },
       },
     },
@@ -407,6 +411,15 @@ async function confirmEvents(env: Env, user: TokenUser, args: Record<string, unk
   if (selections.length === 0 || selections.length > 500) {
     return { error: 'Indica entre 1 y 500 eventos en event_ids o selections.' };
   }
+  let requestedRange: { from: string; to: string } | null = null;
+  if (args.date_from !== undefined || args.date_to !== undefined) {
+    const from = args.date_from;
+    const to = args.date_to === undefined ? from : args.date_to;
+    if (!isCalendarDate(from) || !isCalendarDate(to) || to < from || dateDiff(from, to) > 61) {
+      return { error: 'Indica date_from y date_to válidos (YYYY-MM-DD), con un rango máximo de 62 días.' };
+    }
+    requestedRange = { from, to };
+  }
 
   const known = new Map<string, Awaited<ReturnType<typeof fetchCalendarEvents>>[number]>();
   const synced = await loadSyncedEvents(env.DB, user.id);
@@ -432,6 +445,55 @@ async function confirmEvents(env: Env, user: TokenUser, args: Record<string, unk
       // Fall back to the last web sync.
     }
   }
+
+  // Explicit event ids must resolve even when their dates are outside the default window.
+  const unresolved = new Map<string, 'out_of_window' | 'lookup_unavailable'>();
+  if (token) {
+    const pending = () => [...new Set(selections.map((s) => s.eventId))].filter((id) => !known.has(id));
+    if (requestedRange && pending().length > 0) {
+      try {
+        const ranged = await fetchCalendarEvents(
+          token,
+          requestedRange.from + 'T00:00:00-05:00',
+          requestedRange.to + 'T23:59:59-05:00'
+        );
+        for (const evt of ranged) known.set(evt.id, evt);
+      } catch {
+        // Direct lookup below can still resolve the events.
+      }
+    }
+    if (pending().length > 10) {
+      const lockDays = await loadLockDays(env.DB);
+      const unlocks = await loadActiveUnlocks(env.DB, user.id);
+      let back = Math.max(calendarDays(args.days_back), 31, lockDays);
+      back = Math.max(back, 31);
+      for (const u of unlocks) {
+        back = Math.max(back, dateDiff(u.startDate, bogotaDateString(0)));
+      }
+      try {
+        const wider = await fetchCalendarEvents(
+          token,
+          bogotaDateString(-back) + 'T00:00:00-05:00',
+          bogotaDateString(31) + 'T23:59:59-05:00'
+        );
+        for (const evt of wider) known.set(evt.id, evt);
+      } catch {
+        // Continue with direct lookups.
+      }
+    }
+    const missing = pending();
+    const maxDirect = 40;
+    for (let i = 0; i < Math.min(missing.length, maxDirect); i += 5) {
+      const chunk = missing.slice(i, Math.min(i + 5, maxDirect));
+      const found = await Promise.all(chunk.map((id) => fetchCalendarEventById(token!, id)));
+      found.forEach((lookup, index) => {
+        const id = chunk[index];
+        if (lookup.kind === 'found') known.set(id, lookup.event);
+        else if (lookup.kind === 'error') unresolved.set(id, 'lookup_unavailable');
+      });
+    }
+    for (const id of missing.slice(maxDirect)) unresolved.set(id, 'out_of_window');
+  }
   if (known.size === 0 && !token) {
     return {
       error:
@@ -444,7 +506,7 @@ async function confirmEvents(env: Env, user: TokenUser, args: Record<string, unk
     { id: user.id, isAdmin: user.role === 'admin' },
     selections,
     [...known.values()],
-    { dryRun: args.dry_run === true }
+    { dryRun: args.dry_run === true, unresolved }
   );
   return {
     dry_run: result.dryRun,

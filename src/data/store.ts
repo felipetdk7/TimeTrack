@@ -1,4 +1,4 @@
-import { useState, useCallback, useRef } from 'react';
+import { useState, useCallback, useRef, useEffect } from 'react';
 import { api, ApiError } from '../services/api';
 import { usePeriods } from './usePeriods';
 
@@ -90,6 +90,7 @@ export type CalendarConfirmBatchResult = {
 export interface SystemSettings {
   lockDays: number;
   companyDomain: string;
+  weeklyGoalHours?: number;
 }
 
 export interface TimerState {
@@ -391,12 +392,59 @@ export const useTimeTrackStore = () => {
     );
   };
 
-  const startTimer = async (taskId: string) => {
+  const timerBusy = useRef(false);
+  const startTimer = async (taskId: string): Promise<{ success: boolean; error?: string }> => {
     const task = tasks.find((t) => t.id === taskId);
-    if (!task) return;
-    const res = await api.startTimer(taskId, task.projectId);
-    setTimer(res.timer);
+    if (!task) return { success: false, error: 'Tarea no encontrada.' };
+    if (timerBusy.current) return { success: false, error: 'Espera a que termine el cambio de temporizador.' };
+    timerBusy.current = true;
+    try {
+      const res = await api.startTimer(taskId, task.projectId);
+      setTimer(res.timer);
+      if (res.stoppedEntry) {
+        const saved = res.stoppedEntry;
+        setEntries((prev) => [saved, ...prev.filter((e) => e.id !== saved.id)]);
+        await refreshFromServer().catch(() => undefined);
+      }
+      return { success: true };
+    } catch (e) {
+      await refreshFromServer().catch(() => undefined);
+      return {
+        success: false,
+        error: e instanceof ApiError ? e.message : 'No se pudo iniciar el temporizador.',
+      };
+    } finally {
+      timerBusy.current = false;
+    }
   };
+
+  const timerRef = useRef(timer);
+  timerRef.current = timer;
+  useEffect(() => {
+    if (!activeUser?.id) return;
+    let cancelled = false;
+    const sync = async () => {
+      if (timerBusy.current) return;
+      try {
+        const res = await api.getTimer();
+        if (cancelled || timerBusy.current) return;
+        const prev = timerRef.current;
+        if (prev.taskId !== res.timer.taskId || prev.startTime !== res.timer.startTime) {
+          setTimer(res.timer);
+          await refreshFromServer().catch(() => undefined);
+        }
+      } catch {
+        // Keep the current state until the next sync.
+      }
+    };
+    const interval = setInterval(() => void sync(), 30000);
+    window.addEventListener('focus', sync);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+      window.removeEventListener('focus', sync);
+    };
+  }, [activeUser?.id, refreshFromServer]);
 
   const stopTimer = async (save: boolean = true, note: string = '') => {
     if (!timer.taskId || !timer.startTime || !activeUser) return null;
@@ -405,6 +453,7 @@ export const useTimeTrackStore = () => {
       setTimer(res.timer);
       if (res.entry) {
         setEntries((prev) => [res.entry!, ...prev]);
+        await refreshFromServer().catch(() => undefined);
         return res.entry;
       }
       if (res.error && res.suggested) {
@@ -436,7 +485,10 @@ export const useTimeTrackStore = () => {
       const res = await api.createEntry(entryData);
       if (res.entry) {
         setEntries((prev) => [res.entry, ...prev]);
-        if (!entryData.taskId || !tasks.some((t) => t.id === res.entry.taskId)) {
+        if (
+          !entryData.taskId ||
+          !tasks.some((t) => t.id === res.entry.taskId && t.assignedTo)
+        ) {
           await refreshFromServer().catch(() => undefined);
         }
         if (entryData.calendarEventId) {
@@ -586,7 +638,7 @@ export const useTimeTrackStore = () => {
             c.id === eventId ? { ...c, status: 'confirmed' as const } : c
           )
         );
-        if (!tId || !tasks.some((t) => t.id === res.entry.taskId)) {
+        if (!tId || !tasks.some((t) => t.id === res.entry.taskId && t.assignedTo)) {
           await refreshFromServer().catch(() => undefined);
         }
       }

@@ -174,7 +174,14 @@ adminRoutes.post('/admin/import-catalog', async (c) => {
 });
 
 adminRoutes.patch('/admin/settings', async (c) => {
-  const body = await c.req.json<{ lockDays?: number; companyDomain?: string }>();
+  const body = await c.req.json<{ lockDays?: number; companyDomain?: string; weeklyGoalHours?: number }>();
+  if (body.weeklyGoalHours !== undefined) {
+    const goal = body.weeklyGoalHours;
+    if (typeof goal !== 'number' || !Number.isFinite(goal) || goal <= 0 || goal > 168) {
+      return c.json({ error: 'La meta semanal debe ser mayor que 0 y máximo 168 horas.' }, 400);
+    }
+    await setSetting(c.env.DB, 'weeklyGoalHours', String(goal));
+  }
   if (body.lockDays !== undefined) {
     await setSetting(c.env.DB, 'lockDays', String(Math.max(0, body.lockDays)));
   }

@@ -28,6 +28,9 @@ import {
 } from 'lucide-react';
 import { AgentsPanel } from './AgentsPanel';
 import { CalendarSyncStatus } from './CalendarSyncStatus';
+import { Timesheet, TaskProgress } from './Timesheet';
+import { TaskAssignmentPanel, WeeklyGoalSettings } from './TimesheetAdmin';
+import { HeaderTimerSwitch, useTaskHours } from './HeaderTimer';
 import { AdminUnlockPanel, PeriodBanner, PeriodHeaderHint, UnlockRequestDialog } from './PeriodPanels';
 import { AdminPrefixRulesPanel, MyCalendarRulesPanel } from './CalendarRulesPanels';
 import { calendarEmptySummary, describeCalendarSync } from './data/calendarSync';
@@ -284,7 +287,7 @@ export default function App() {
 
   // UI State
   const [activeTab, setActiveTab] = useState<
-    'week' | 'projects' | 'tasks' | 'entries' | 'calendar' | 'reports' | 'settings' | 'agents'
+    'week' | 'timesheet' | 'projects' | 'tasks' | 'entries' | 'calendar' | 'reports' | 'settings' | 'agents'
   >('week');
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const [unlockDialog, setUnlockDialog] = useState<{ date?: string } | null>(null);
@@ -1461,6 +1464,19 @@ export default function App() {
     ? projects
     : projects.filter((p) => myProjectIds.has(p.id));
 
+  const teamTaskHours = useTaskHours(Boolean(activeUser) && activeTab === 'tasks', entries);
+
+  const handleStartTimer = async (taskId: string) => {
+    const result = await startTimer(taskId);
+    if (!result.success && result.error) showToast('error', result.error);
+  };
+
+  useEffect(() => {
+    if (!showManualEntryModal) {
+      window.dispatchEvent(new Event('timetrack:entries-changed'));
+    }
+  }, [showManualEntryModal]);
+
   // Loading auth state
   if (!authReady) {
     return (
@@ -1651,6 +1667,13 @@ export default function App() {
           )}
         </div>
 
+          <HeaderTimerSwitch
+            timer={timer}
+            tasks={tasks}
+            projects={projects}
+            onStart={(taskId) => void handleStartTimer(taskId)}
+          />
+
           <CalendarSyncStatus
             variant="header"
             lastSync={lastCalendarSync}
@@ -1752,6 +1775,24 @@ export default function App() {
                 }`}
               />
               <span>Tareas</span>
+            </button>
+
+            <button
+              onClick={() => setActiveTab('timesheet')}
+              className={`w-full flex items-center space-x-3 px-3 py-2 rounded-lg text-sm font-medium transition-colors cursor-pointer ${
+                activeTab === 'timesheet'
+                  ? 'bg-emerald-50 text-emerald-900'
+                  : 'text-slate-600 hover:bg-slate-50'
+              }`}
+            >
+              <FileText
+                className={`w-4.5 h-4.5 ${
+                  activeTab === 'timesheet'
+                    ? 'text-emerald-600'
+                    : 'text-slate-400'
+                }`}
+              />
+              <span>Hoja de horas</span>
             </button>
 
             <button
@@ -1912,7 +1953,10 @@ export default function App() {
                     ¡Hola, {activeUser.name}!
                   </h1>
                   <p className="text-xs text-slate-500">
-                    Resumen de tu semana · Zona Horaria: América/Bogotá
+                    Resumen de tu semana · Zona Horaria: América/Bogotá{' '}
+                    <button type="button" onClick={() => setActiveTab('timesheet')} className="underline text-emerald-700 font-semibold cursor-pointer">
+                      Ver hoja de horas
+                    </button>
                   </p>
                 </div>
                 <div className="flex items-center space-x-3">
@@ -2173,16 +2217,14 @@ export default function App() {
                                   </button>
                                 ) : (
                                   <button
-                                    onClick={() => void startTimer(task.id)}
-                                    disabled={!!timer.taskId}
+                                    onClick={() => void handleStartTimer(task.id)}
+                                    title={timer.taskId ? 'Guardar el temporizador actual y cambiar a esta tarea' : 'Iniciar temporizador'}
                                     className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 border transition-colors cursor-pointer ${
-                                      timer.taskId
-                                        ? 'bg-slate-50 text-slate-400 border-slate-200 cursor-not-allowed opacity-60'
-                                        : 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
+                                      'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
                                     }`}
                                   >
                                     <Play className="w-3 h-3 fill-current" />
-                                    Iniciar
+                                    {timer.taskId ? 'Cambiar aquí' : 'Iniciar'}
                                   </button>
                                 )}
                               </div>
@@ -2536,8 +2578,8 @@ export default function App() {
                                 {proj?.name || 'Proyecto'}
                               </span>
                               <span className="font-mono tabular-nums whitespace-nowrap">
-                                {task.estimatedHours == null ? 'Sin estimado' : 'Est: ' + task.estimatedHours + 'h'} · Reg:{' '}
-                                {taskLoggedHours.toFixed(1)}h
+                                {task.estimatedHours == null ? '' : 'Est: ' + task.estimatedHours + 'h · '}Reg:{' '}
+                                {(teamTaskHours ? teamTaskHours[task.id] || 0 : taskLoggedHours).toFixed(1)}h
                               </span>
                             </div>
                             <h4 className="text-sm font-bold text-slate-900 leading-tight">
@@ -2549,6 +2591,11 @@ export default function App() {
                               </p>
                             )}
                           </div>
+
+                          <TaskProgress
+                            logged={teamTaskHours ? teamTaskHours[task.id] || 0 : taskLoggedHours}
+                            estimated={task.estimatedHours}
+                          />
 
                           <div className="pt-2 border-t border-slate-100 flex items-center justify-between">
                             <div className="flex items-center space-x-1.5 overflow-hidden">
@@ -2562,15 +2609,15 @@ export default function App() {
                               </span>
                             </div>
 
-                            <span className="text-xs text-slate-400 shrink-0 font-mono tabular-nums">
-                              {task.dueDate
-                                ? task.dueDate
-                                    .split('-')
-                                    .slice(1)
-                                    .reverse()
-                                    .join('/')
-                                : 'Sin plazo'}
-                            </span>
+                            {task.dueDate && (
+                              <span className="text-xs text-slate-400 shrink-0 font-mono tabular-nums">
+                                {task.dueDate
+                                  .split('-')
+                                  .slice(1)
+                                  .reverse()
+                                  .join('/')}
+                              </span>
+                            )}
                           </div>
 
                           <div className="flex justify-between items-center gap-2 pt-1">
@@ -2608,16 +2655,14 @@ export default function App() {
                                 </button>
                               ) : (
                                 <button
-                                  onClick={() => void startTimer(task.id)}
-                                  disabled={!!timer.taskId}
+                                  onClick={() => void handleStartTimer(task.id)}
+                                  title={timer.taskId ? 'Guardar el temporizador actual y cambiar a esta tarea' : 'Iniciar temporizador'}
                                   className={`px-2.5 py-1 rounded-md text-xs flex items-center gap-1 border font-semibold cursor-pointer ${
-                                    timer.taskId
-                                      ? 'bg-slate-50 text-slate-300 border-slate-200 cursor-not-allowed opacity-60'
-                                      : 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
+                                    'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
                                   }`}
                                 >
                                   <Play className="w-3 h-3 fill-current" />
-                                  Medir
+                                  {timer.taskId ? 'Cambiar aquí' : 'Medir'}
                                 </button>
                               )}
                             </div>
@@ -2659,6 +2704,17 @@ export default function App() {
                 }}
               />
             </div>
+          )}
+
+          {activeTab === 'timesheet' && (
+            <Timesheet
+              activeUser={activeUser}
+              users={users}
+              projects={projects}
+              tasks={tasks}
+              onChanged={refreshFromServer}
+              onEditEntry={openEditEntryModal}
+            />
           )}
 
           {/* TAB 4: HISTORIAL DE HORAS */}
@@ -3782,6 +3838,12 @@ export default function App() {
                 </div>
               </form>
 
+              <WeeklyGoalSettings
+                value={settings.weeklyGoalHours ?? 43}
+                onSaved={() => void refreshFromServer()}
+              />
+              <TaskAssignmentPanel onChanged={refreshFromServer} />
+
               <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
                 <div className="flex items-center gap-2">
                   <Upload className="w-4 h-4 text-slate-600" />
@@ -4038,6 +4100,17 @@ export default function App() {
                 className="w-full text-left px-3 py-2 rounded-md text-sm font-medium flex items-center space-x-2 text-slate-700 hover:bg-slate-50"
               >
                 <span>Agentes / MCP</span>
+              </button>
+
+              <button
+                onClick={() => {
+                  setActiveTab('timesheet');
+                  setIsMobileMenuOpen(false);
+                }}
+                className="w-full text-left px-3 py-2 rounded-md text-sm font-medium flex items-center space-x-2 text-slate-700 hover:bg-slate-50"
+              >
+                <FileText className="w-4 h-4" />
+                <span>Hoja de horas</span>
               </button>
 
               <button

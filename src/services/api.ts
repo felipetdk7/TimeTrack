@@ -114,8 +114,13 @@ export const api = {
         companyDomain: settings.companyDomain,
       }),
     }),
+  getTimer: () =>
+    apiFetch<{ timer: import('../data/store').TimerState }>('/api/timer'),
   startTimer: (taskId: string, projectId: string) =>
-    apiFetch<{ timer: import('../data/store').TimerState }>(
+    apiFetch<{
+      timer: import('../data/store').TimerState;
+      stoppedEntry?: import('../data/store').TimeEntry;
+    }>(
       '/api/timer/start',
       { method: 'POST', body: JSON.stringify({ taskId, projectId }) }
     ),

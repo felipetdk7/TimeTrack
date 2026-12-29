@@ -245,12 +245,12 @@ try {
     assert.equal(schema.properties.dry_run.type, 'boolean');
   });
 
-  await test('R1: MCP, web and Calendar use one unassigned General task per project', async () => {
+  await test('R1: MCP, web and Calendar share one General task per project, assigned to the first user logging time', async () => {
     const concurrent = await Promise.all([log(a, 'p2'), log(b, 'p2', { task_id: null, task_title: '' })]);
     for (const r of concurrent) assert.equal(r.isError, false, JSON.stringify(r));
     let general = await sql("SELECT * FROM tasks WHERE project_id='p2' AND name='General'");
     assert.equal(general.length, 1);
-    assert.equal(general[0].assignee_id, null);
+    assert.ok([a.id, b.id].includes(general[0].assignee_id));
     assert.equal(general[0].created_by, null);
     assert.equal(general[0].estimate_value, null);
     for (const r of concurrent) assert.equal(r.entry.taskId, general[0].id);
@@ -269,14 +269,14 @@ try {
     assert.equal(cal.json.entry.taskId, web.json.entry.taskId);
     general = await sql("SELECT * FROM tasks WHERE project_id='p3' AND name='General'");
     assert.equal(general.length, 1);
-    assert.equal(general[0].assignee_id, null);
+    assert.equal(general[0].assignee_id, admin.id);
     assert.notEqual(general[0].id, concurrent[0].entry.taskId);
 
     const reused = await log(b, 'existing');
     assert.equal(reused.entry.taskId, 'legacy');
     const legacy = (await sql("SELECT * FROM tasks WHERE id='legacy'"))[0];
     assert.equal(legacy.estimated_hours, 8);
-    assert.equal(legacy.assignee_id, null);
+    assert.equal(legacy.assignee_id, b.id);
 
     const edited = await api(admin, 'PATCH', '/api/entries/' + web.json.entry.id, {
       projectId: 'p4', taskId: '',

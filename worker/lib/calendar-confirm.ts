@@ -238,6 +238,8 @@ export type ConfirmOutcome = {
     | 'locked'
     | 'overlap'
     | 'not_found'
+    | 'out_of_window'
+    | 'lookup_unavailable'
     | 'invalid'
     | 'error';
   error?: string;
@@ -266,17 +268,21 @@ export function summarizeConfirm(outcomes: ConfirmOutcome[], dryRun: boolean) {
   const already = count('already_registered') + count('matched_legacy');
   const discarded = count('discarded');
   const overlap = count('overlap');
+  const outside = count('out_of_window');
+  const unavailable = count('lookup_unavailable');
   const other = outcomes.filter(
     (o) =>
       o.result !== 'registered' &&
       o.result !== 'would_register' &&
-      !['no_project', 'locked', 'already_registered', 'matched_legacy', 'discarded', 'overlap'].includes(o.reason || '')
+      !['no_project', 'locked', 'already_registered', 'matched_legacy', 'discarded', 'overlap', 'out_of_window', 'lookup_unavailable'].includes(o.reason || '')
   ).length;
   if (noProject) parts.push(noProject + ' sin proyecto');
   if (locked) parts.push(plural(locked, 'bloqueado', 'bloqueados'));
   if (already) parts.push(plural(already, 'ya registrado', 'ya registrados'));
   if (discarded) parts.push(plural(discarded, 'descartado', 'descartados'));
   if (overlap) parts.push(overlap + ' con cruce de horario');
+  if (outside) parts.push(outside + ' fuera del rango');
+  if (unavailable) parts.push(unavailable + ' sin consultar en Calendar');
   if (other) parts.push(plural(other, 'con error', 'con error'));
   const skipped = outcomes.length - registered;
   const head = (dryRun ? 'Se registrarían ' : 'Registrados ') + registered;
@@ -303,7 +309,10 @@ export async function confirmCalendarEvents(
   user: { id: string; isAdmin: boolean },
   selections: ConfirmSelection[],
   knownEvents: GoogleCalendarEvent[],
-  options: { dryRun?: boolean } = {}
+  options: {
+    dryRun?: boolean;
+    unresolved?: Map<string, 'out_of_window' | 'lookup_unavailable'>;
+  } = {}
 ) {
   const dryRun = options.dryRun === true;
   const catalog = await loadCatalog(db);
@@ -335,7 +344,20 @@ export async function confirmCalendarEvents(
     seen.add(eventId);
     const evt = byId.get(eventId);
     if (!evt || shouldSkipCalendarTitle(evt.title)) {
-      outcomes.push({ eventId, result: 'skipped', reason: 'not_found', error: 'Evento no encontrado en la última sincronización.' });
+      const reason = options.unresolved?.get(eventId);
+      if (reason) {
+        outcomes.push({
+          eventId,
+          result: 'skipped',
+          reason,
+          error:
+            reason === 'out_of_window'
+              ? 'Evento fuera del rango consultado. Confírmalo en un lote más pequeño o indica date_from y date_to.'
+              : 'No se pudo consultar el evento en Google Calendar. Inténtalo de nuevo.',
+        });
+      } else {
+        outcomes.push({ eventId, result: 'skipped', reason: 'not_found', error: 'Evento no encontrado en la última sincronización.' });
+      }
       continue;
     }
     const date = bogotaDateFromIso(evt.startIso);

@@ -24,6 +24,7 @@ npm run test:ux-block1       # D1 en memoria y Google Calendar simulado
 npm run test:ux-block2       # bloque 2: vista por día, confirmación por lote, reglas y MCP
 npm run test:calendar-legacy # registros anteriores sin calendar_event_id, deduplicación y backfill
 npm run test:ux-block3       # bloque 3: cierre de períodos y solicitudes de apertura
+npm run test:ux-block4       # bloque 4: hoja de horas, asignaciones y temporizador único
 
 # Base aislada para las pruebas HTTP
 npx wrangler d1 migrations apply timetrack-tif-db --local --env="" --persist-to /tmp/timetrack-test
@@ -389,3 +390,17 @@ API: `GET` y `POST /api/unlock-requests`; para admins, `GET /api/admin/unlock-re
 MCP: `timetrack_get_week_summary` y `timetrack_get_calendar_events` aceptan `include_lock_status: true` para devolver el estado de cada día y los días restantes. MCP no permite aprobar solicitudes.
 
 Pruebas: `npm run test:ux-block3`.
+
+## Bloque 4: hoja de horas, tablero y temporizador
+
+**Hoja de horas** muestra de lunes a domingo las filas por proyecto y tarea. Las celdas permiten crear o cambiar horas; si una celda tiene varios registros, cada uno se abre por separado. La meta común es **weeklyGoalHours**, inicialmente 43 horas, editable por un Admin. Se reparte entre lunes y viernes. Los festivos de Colombia y los eventos de todo el día fuera de la oficina reducen las horas esperadas.
+
+El tablero muestra horas registradas frente a estimadas, en rojo si se supera el estimado. Al registrar horas en una tarea sin responsable, esta se asigna al usuario. La migración **0009** agrega la meta y los disparadores de asignación automática.
+
+API: **GET /api/timesheet**, **GET /api/task-hours** y, para admins, **POST /api/admin/task-assignment-backfill**, que solo simula salvo con **dryRun: false**. Solo asigna tareas en las que una única persona activa registró horas.
+
+Cada usuario tiene un solo temporizador, visible en el encabezado. Iniciar otra tarea guarda el tiempo anterior y cambia a la nueva.
+
+MCP: **timetrack_confirm_events** busca directamente por id los eventos que no están en el rango predeterminado y acepta **date_from** y **date_to** opcionales.
+
+Pruebas: **npm run test:ux-block4**.

@@ -104,6 +104,7 @@ bootstrapRoutes.get('/bootstrap', requireAuth, async (c) => {
     settings: {
       lockDays: settings.lockDays,
       companyDomain: settings.companyDomain,
+      weeklyGoalHours: settings.weeklyGoalHours,
     },
     user: me ? mapUser(me) : null,
     users: (usersResult.results || []).map(mapUser),

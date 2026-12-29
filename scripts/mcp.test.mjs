@@ -112,7 +112,7 @@ assert.ok(logPayload.entry, 'MCP log should create an entry');
   const generalRows = JSON.parse(d1("SELECT id, assignee_id, estimate_value FROM tasks WHERE project_id = 'p-test' AND name = 'General'"));
   assert.equal(generalRows[0].results.length, 1);
   assert.equal(generalRows[0].results[0].id, general.entry.taskId);
-  assert.equal(generalRows[0].results[0].assignee_id, null);
+  assert.equal(generalRows[0].results[0].assignee_id, general.entry.userId);
   assert.equal(generalRows[0].results[0].estimate_value, null);
 
   const conflict = await call({ task_title: 'Must not remain', start_time: '22:10', end_time: '22:40' });
