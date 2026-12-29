@@ -72,16 +72,42 @@ function containsPhrase(haystack: string, needle: string): boolean {
   return (' ' + haystack + ' ').includes(' ' + needle + ' ');
 }
 
-export type MatchSource = 'history' | 'exact' | 'suggested';
+export type MatchSource = 'history' | 'exact' | 'suggested' | 'admin_rule' | 'user_rule';
 
 export type LearnedRule = {
-  patternType: 'exact_title' | 'prefix';
+  patternType: 'exact_title' | 'prefix' | 'contains';
   patternKey: string;
   projectId: string;
   taskId: string | null;
 };
 
 export type MatchConfidence = 'high' | 'medium' | 'low';
+
+export type AdminPrefixRule = {
+  prefix: string;
+  projectId: string;
+  taskId: string | null;
+};
+
+export type UserContainsRule = {
+  patternKey: string;
+  projectId: string;
+  taskId: string | null;
+};
+
+// Past time entries of the same user, used for normalized history matching.
+export type HistoryEntry = {
+  description: string;
+  projectId: string;
+  taskId: string | null;
+  taskName?: string | null;
+};
+
+export type MatchContext = {
+  adminPrefixRules?: AdminPrefixRule[];
+  containsRules?: UserContainsRule[];
+  historyEntries?: HistoryEntry[];
+};
 
 export type CatalogMatch = {
   projectId?: string;
@@ -120,6 +146,29 @@ export function calendarPrefixKey(title: string): string | null {
 
 export function calendarExactTitleKey(title: string): string {
   return norm(title);
+}
+
+/**
+ * Normalized title for loose history matching: drops parenthetical parts,
+ * a leading "Calendario:" / "Sincronizado de Calendar:" note prefix,
+ * punctuation and accents.
+ */
+export function calendarHistoryKey(title: string): string {
+  const stripped = title
+    .replace(/^\s*(calendario|sincronizado de calendar)\s*:\s*/i, '')
+    .replace(/\([^)]*\)/g, ' ')
+  return norm(stripped);
+}
+
+function phrasePrefix(longer: string, shorter: string): boolean {
+  return longer === shorter || longer.startsWith(shorter + ' ');
+}
+
+function looseHistoryMatch(a: string, b: string): boolean {
+  if (!a || !b) return false;
+  if (Math.min(a.length, b.length) < 4) return false;
+  if (phrasePrefix(a, b) || phrasePrefix(b, a)) return true;
+  return containsPhrase(a, b) || containsPhrase(b, a);
 }
 
 const AREA_RULES: Array<{ keys: string[]; targets: string[] }> = [
@@ -236,7 +285,8 @@ function findEventMatch(
   tasks: CatalogTask[],
   clients: CatalogClient[],
   rules: CalendarRule[] = [],
-  learned: LearnedRule[] = []
+  learned: LearnedRule[] = [],
+  context: MatchContext = {}
 ): CatalogMatch {
   const activeProject = (id: string) => projects.some((p) => p.id === id);
   const activeTask = (id: string | null | undefined, projectId: string) =>
@@ -255,6 +305,129 @@ function findEventMatch(
       matchSource: 'history',
       confidence: 'high',
     };
+  }
+
+  const historyKey = calendarHistoryKey(title);
+  const titleNormAll = norm(title);
+
+  // Explicit user "contains" rules.
+  const containsHits = (context.containsRules || []).filter(
+    (r) => r.patternKey && containsPhrase(titleNormAll, r.patternKey) && activeProject(r.projectId)
+  );
+  if (containsHits.length > 0) {
+    const longest = Math.max(...containsHits.map((r) => r.patternKey.length));
+    const best = containsHits.filter((r) => r.patternKey.length === longest);
+    if (new Set(best.map((r) => r.projectId)).size === 1) {
+      const hit = best[0];
+      return {
+        projectId: hit.projectId,
+        taskId: activeTask(hit.taskId, hit.projectId) ? hit.taskId! : undefined,
+        matchSource: 'user_rule',
+        confidence: 'high',
+      };
+    }
+  }
+
+  const parsedEarly = parseCalendarTitle(title);
+  if (parsedEarly) {
+    const prefixRaw = parsedEarly.kind === 'bracket' ? parsedEarly.projectName : parsedEarly.clientName;
+    const exactProjects = projects.filter((p) => norm(p.name) === norm(prefixRaw));
+    if (exactProjects.length === 1) {
+      const task = taskNamed(tasks, exactProjects[0].id, norm(parsedEarly.taskName));
+      return { projectId: exactProjects[0].id, taskId: task?.id, matchSource: 'exact' };
+    }
+  }
+  const exactTitleProjectsEarly = projects.filter((p) => norm(p.name) === titleNormAll);
+  if (exactTitleProjectsEarly.length === 1) {
+    return { projectId: exactTitleProjectsEarly[0].id, matchSource: 'exact' };
+  }
+  const exactTitleTasksEarly = tasks.filter((t) => norm(t.name) === titleNormAll);
+  if (exactTitleTasksEarly.length === 1 && activeProject(exactTitleTasksEarly[0].projectId)) {
+    return {
+      projectId: exactTitleTasksEarly[0].projectId,
+      taskId: exactTitleTasksEarly[0].id,
+      matchSource: 'exact',
+    };
+  }
+
+  // Admin client-prefix rules: the title starts with the prefix.
+  const adminHits = (context.adminPrefixRules || [])
+    .map((r) => ({ r, key: norm(r.prefix) }))
+    .filter(({ r, key }) => {
+      if (!key || !activeProject(r.projectId)) return false;
+      const rawPrefix = r.prefix.trim().toLowerCase();
+      const rawTitle = title.trim().toLowerCase();
+      return rawTitle.startsWith(rawPrefix) || phrasePrefix(titleNormAll, key);
+    })
+    .sort((a, b) => b.key.length - a.key.length);
+  if (adminHits.length > 0) {
+    const hit = adminHits[0].r;
+    return {
+      projectId: hit.projectId,
+      taskId: activeTask(hit.taskId, hit.projectId) ? hit.taskId! : undefined,
+      matchSource: 'admin_rule',
+      confidence: 'high',
+    };
+  }
+
+  // Legacy admin calendar_rules (substring match), kept at admin priority.
+  for (const rule of [...rules].sort((a, b) => b.priority - a.priority)) {
+    if (rule.pattern && title.toLowerCase().includes(rule.pattern.toLowerCase())) {
+      if (rule.projectId && activeProject(rule.projectId)) {
+        return {
+          projectId: rule.projectId,
+          taskId: rule.taskId && activeTask(rule.taskId, rule.projectId) ? rule.taskId : undefined,
+          matchSource: 'admin_rule',
+          confidence: 'high',
+        };
+      }
+    }
+  }
+
+  // Normalized history: learned rules and past entries of the same user.
+  {
+    type Vote = { projectId: string; taskId: string | null; weight: number };
+    const votes: Vote[] = [];
+    for (const r of learned) {
+      if (!activeProject(r.projectId)) continue;
+      if (r.patternType === 'prefix') {
+        const key = r.patternKey;
+        if (key && key.length >= 2 && (phrasePrefix(titleNormAll, key) || phrasePrefix(historyKey, key))) {
+          votes.push({ projectId: r.projectId, taskId: r.taskId, weight: 1 });
+        }
+        continue;
+      }
+      const key = calendarHistoryKey(r.patternKey);
+      if (looseHistoryMatch(historyKey, key)) {
+        votes.push({ projectId: r.projectId, taskId: r.taskId, weight: 1 });
+      }
+    }
+    for (const e of context.historyEntries || []) {
+      if (!activeProject(e.projectId)) continue;
+      const descKey = calendarHistoryKey(e.description || '');
+      const taskKey = e.taskName && norm(e.taskName) !== 'general' ? calendarHistoryKey(e.taskName) : '';
+      if (looseHistoryMatch(historyKey, descKey) || (taskKey && looseHistoryMatch(historyKey, taskKey))) {
+        votes.push({ projectId: e.projectId, taskId: e.taskId, weight: 1 });
+      }
+    }
+    if (votes.length > 0) {
+      const byProject = new Map<string, Vote[]>();
+      for (const v of votes) byProject.set(v.projectId, [...(byProject.get(v.projectId) || []), v]);
+      const ranked = [...byProject.entries()].sort((a, b) => b[1].length - a[1].length);
+      if (ranked.length === 1 || ranked[0][1].length > ranked[1][1].length) {
+        const [projectId, list] = ranked[0];
+        const taskCounts = new Map<string, number>();
+        for (const v of list) {
+          if (activeTask(v.taskId, projectId)) taskCounts.set(v.taskId!, (taskCounts.get(v.taskId!) || 0) + 1);
+        }
+        const taskRanked = [...taskCounts.entries()].sort((a, b) => b[1] - a[1]);
+        const taskId =
+          taskRanked.length > 0 && (taskRanked.length === 1 || taskRanked[0][1] > taskRanked[1][1])
+            ? taskRanked[0][0]
+            : undefined;
+        return { projectId, taskId, matchSource: 'history', confidence: 'medium' };
+      }
+    }
   }
 
   if (prefixKey) {
@@ -372,6 +545,10 @@ export function matchEventToCatalog(
   if (!match.projectId || !match.matchSource) return {};
   if (match.confidence) return match;
   const confidence: MatchConfidence =
-    match.matchSource === 'exact' ? 'high' : match.matchSource === 'history' ? 'medium' : 'low';
+    match.matchSource === 'exact' || match.matchSource === 'admin_rule' || match.matchSource === 'user_rule'
+      ? 'high'
+      : match.matchSource === 'history'
+        ? 'medium'
+        : 'low';
   return { ...match, confidence };
 }

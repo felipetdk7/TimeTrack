@@ -51,9 +51,39 @@ export interface CalendarEvent {
   date: string;
   matchedProjectId?: string;
   matchedTaskId?: string;
-  matchSource?: 'history' | 'exact' | 'suggested';
+  matchSource?: 'history' | 'exact' | 'suggested' | 'admin_rule' | 'user_rule';
   confidence?: 'high' | 'medium' | 'low' | null;
-  status: 'pending' | 'confirmed' | 'discarded';
+  status: 'pending' | 'confirmed' | 'discarded' | 'locked' | 'unmatched';
+  durationMinutes?: number;
+  registered?: {
+    entryId: string;
+    hours: number;
+    projectId: string;
+    project: string;
+    taskId: string;
+    task: string;
+  } | null;
+}
+
+export type CalendarConfirmBatchResult = {
+  dryRun: boolean;
+  summary: string;
+  counts: {
+    registered: number;
+    skipped: number;
+    skippedNoProject: number;
+    skippedLocked: number;
+    skippedAlreadyRegistered: number;
+    skippedDiscarded: number;
+    skippedOverlap: number;
+    skippedOther: number;
+  };
+  results: Array<{
+    eventId: string;
+    result: 'registered' | 'would_register' | 'already_registered' | 'skipped';
+    reason?: string;
+    error?: string;
+  }>;
 }
 
 export interface SystemSettings {
@@ -145,8 +175,10 @@ function calendarStatus(
   logged: Set<string>,
   discarded: Set<string>
 ): CalendarEvent['status'] {
-  if (logged.has(evt.id)) return 'confirmed';
-  if (discarded.has(evt.id)) return 'discarded';
+  if ((evt.status as string) === 'registered' || logged.has(evt.id)) return 'confirmed';
+  if (discarded.has(evt.id) || evt.status === 'discarded') return 'discarded';
+  if (evt.status === 'locked') return 'locked';
+  if (evt.status === 'unmatched') return 'unmatched';
   return 'pending';
 }
 
@@ -276,7 +308,12 @@ export const useTimeTrackStore = () => {
             try {
               const state = await api.calendarState();
               if (generation !== calendarGeneration.current) return;
-              setCalendarEvents(state.events);
+              setCalendarEvents(
+                state.events.map((evt) => ({
+                  ...evt,
+                  status: calendarStatus(evt, new Set<string>(), new Set(state.discardedIds || [])),
+                }))
+              );
               setDiscardedCalIds(state.discardedIds || []);
               setCalendarRegisteredCount(state.registeredCount || 0);
               setLastCalendarSync(state.syncedAt);
@@ -559,7 +596,16 @@ export const useTimeTrackStore = () => {
         prev.map((e) =>
           e.status === 'confirmed'
             ? e
-            : { ...e, status: discarded.has(e.id) ? ('discarded' as const) : ('pending' as const) }
+            : {
+                ...e,
+                status: discarded.has(e.id)
+                  ? ('discarded' as const)
+                  : e.status === 'discarded'
+                    ? e.matchedProjectId
+                      ? ('pending' as const)
+                      : ('unmatched' as const)
+                    : e.status,
+              }
         )
       );
       return { success: true };
@@ -567,6 +613,38 @@ export const useTimeTrackStore = () => {
       return {
         success: false,
         error: e instanceof ApiError ? e.message : 'No se pudo actualizar el evento.',
+      };
+    }
+  };
+
+  const confirmCalendarBatch = async (
+    events: Array<{ eventId: string; projectId?: string; taskId?: string }>
+  ): Promise<{ success: boolean; error?: string; result?: CalendarConfirmBatchResult }> => {
+    const generation = calendarGeneration.current;
+    try {
+      const result = await api.confirmCalendarBatch(events);
+      if (generation !== calendarGeneration.current) return { success: false };
+      await refreshFromServer().catch(() => undefined);
+      try {
+        const state = await api.calendarState();
+        if (generation === calendarGeneration.current) {
+          setCalendarEvents(
+            state.events.map((evt) => ({
+              ...evt,
+              status: calendarStatus(evt, new Set<string>(), new Set(state.discardedIds || [])),
+            }))
+          );
+          setDiscardedCalIds(state.discardedIds || []);
+          setCalendarRegisteredCount(state.registeredCount || 0);
+        }
+      } catch {
+        // The entries were saved; the list refreshes on the next load.
+      }
+      return { success: true, result };
+    } catch (e) {
+      return {
+        success: false,
+        error: e instanceof ApiError ? e.message : 'No se pudieron confirmar los eventos.',
       };
     }
   };
@@ -910,6 +988,7 @@ export const useTimeTrackStore = () => {
     discardCalendarSuggestion,
     restoreCalendarSuggestion,
     restoreAllCalendarSuggestions,
+    confirmCalendarBatch,
     addTask,
     updateTask,
     changeTaskStatus,

@@ -1,3 +1,26 @@
+export type CalendarUserRule = {
+  id: string;
+  type: 'exact_title' | 'prefix' | 'contains';
+  pattern: string;
+  projectId: string;
+  projectName: string;
+  taskId: string | null;
+  taskName: string | null;
+  hitCount: number;
+  updatedAt: string;
+  learned: boolean;
+};
+
+export type AdminPrefixRule = {
+  id: string;
+  prefix: string;
+  projectId: string;
+  projectName: string;
+  taskId: string | null;
+  taskName: string | null;
+  updatedAt: string;
+};
+
 export class ApiError extends Error {
   constructor(
     message: string,
@@ -274,6 +297,46 @@ export const api = {
     }>('/api/sheets/preview', {
       method: 'POST',
       body: JSON.stringify({ spreadsheetId, sheetTitle }),
+    }),
+  confirmCalendarBatch: (
+    events: Array<{ eventId: string; projectId?: string; taskId?: string }>
+  ) =>
+    apiFetch<import('../data/store').CalendarConfirmBatchResult>('/api/calendar/confirm-batch', {
+      method: 'POST',
+      body: JSON.stringify({ events }),
+    }),
+  myCalendarRules: () => apiFetch<{ rules: CalendarUserRule[] }>('/api/calendar/my-rules'),
+  saveMyCalendarRule: (rule: { type: string; pattern: string; projectId: string; taskId?: string | null }) =>
+    apiFetch<{ rules: CalendarUserRule[] }>('/api/calendar/my-rules', {
+      method: 'POST',
+      body: JSON.stringify(rule),
+    }),
+  updateMyCalendarRule: (
+    id: string,
+    rule: { type?: string; pattern?: string; projectId?: string; taskId?: string | null }
+  ) =>
+    apiFetch<{ rules: CalendarUserRule[] }>('/api/calendar/my-rules/' + encodeURIComponent(id), {
+      method: 'PUT',
+      body: JSON.stringify(rule),
+    }),
+  deleteMyCalendarRule: (id: string) =>
+    apiFetch<{ rules: CalendarUserRule[] }>('/api/calendar/my-rules/' + encodeURIComponent(id), {
+      method: 'DELETE',
+    }),
+  adminPrefixRules: () => apiFetch<{ rules: AdminPrefixRule[] }>('/api/admin/calendar-prefix-rules'),
+  addAdminPrefixRule: (rule: { prefix: string; projectId: string; taskId?: string | null }) =>
+    apiFetch<{ rule: AdminPrefixRule }>('/api/admin/calendar-prefix-rules', {
+      method: 'POST',
+      body: JSON.stringify(rule),
+    }),
+  updateAdminPrefixRule: (id: string, rule: { prefix: string; projectId: string; taskId?: string | null }) =>
+    apiFetch<{ rule: AdminPrefixRule }>('/api/admin/calendar-prefix-rules/' + encodeURIComponent(id), {
+      method: 'PUT',
+      body: JSON.stringify(rule),
+    }),
+  deleteAdminPrefixRule: (id: string) =>
+    apiFetch<{ ok: boolean }>('/api/admin/calendar-prefix-rules/' + encodeURIComponent(id), {
+      method: 'DELETE',
     }),
   createCalendarEvent: (payload: {
     summary: string;

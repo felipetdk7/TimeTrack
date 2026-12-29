@@ -28,6 +28,7 @@ import {
 } from 'lucide-react';
 import { AgentsPanel } from './AgentsPanel';
 import { CalendarSyncStatus } from './CalendarSyncStatus';
+import { AdminPrefixRulesPanel, MyCalendarRulesPanel } from './CalendarRulesPanels';
 import { calendarEmptySummary, describeCalendarSync } from './data/calendarSync';
 import { KanbanBoard, sortTasksByPosition } from './Kanban';
 import {
@@ -251,6 +252,7 @@ export default function App() {
     discardCalendarSuggestion,
     restoreCalendarSuggestion,
     restoreAllCalendarSuggestions,
+    confirmCalendarBatch,
     addTask,
     updateTask,
     changeTaskStatus,
@@ -351,6 +353,8 @@ export default function App() {
   // Sync state
   const [isSyncing, setIsSyncing] = useState(false);
   const [showDiscardedCalendar, setShowDiscardedCalendar] = useState(false);
+  const [calendarBatchBusy, setCalendarBatchBusy] = useState(false);
+  const [calendarBatchSummary, setCalendarBatchSummary] = useState('');
   const [calendarNotice, setCalendarNotice] = useState<{
     type: 'error' | 'success' | 'info';
     text: string;
@@ -1137,6 +1141,34 @@ export default function App() {
     setActiveTab('calendar');
     if (calendarEvents.length === 0) {
       await handleSyncNow();
+    }
+  };
+
+  const runCalendarBatch = async (scope: CalendarEvent[], label: string) => {
+    // Send every event in scope; the server registers pending ones and reports the rest as skipped.
+    const payload = scope
+      .map((evt) => {
+        const pick = calendarPicks[evt.id];
+        const projectId = pick?.projectId ?? evt.matchedProjectId ?? '';
+        const taskId =
+          pick?.taskId ?? (projectId === evt.matchedProjectId ? evt.matchedTaskId || '' : '');
+        return { eventId: evt.id, projectId, taskId };
+      });
+    if (!scope.some((evt) => evt.status === 'pending' || evt.status === 'unmatched')) {
+      setCalendarBatchSummary(label + ': no hay eventos pendientes.');
+      return;
+    }
+    setCalendarBatchBusy(true);
+    try {
+      const res = await confirmCalendarBatch(payload);
+      if (!res.success || !res.result) {
+        showToast('error', res.error || 'No se pudieron confirmar los eventos.');
+        return;
+      }
+      setCalendarBatchSummary(label + ': ' + res.result.summary);
+      showToast('success', res.result.summary);
+    } finally {
+      setCalendarBatchBusy(false);
     }
   };
 
@@ -2886,6 +2918,8 @@ export default function App() {
                     </div>
                   </div>
 
+                  <MyCalendarRulesPanel projects={projects} tasks={tasks} />
+
                   {/* Events List */}
                   <div className="lg:col-span-2 space-y-3">
                     <div className="flex flex-wrap items-center justify-between gap-2">
@@ -2955,213 +2989,334 @@ export default function App() {
                       );
                     })()}
 
-                    {(
-                      <div className="space-y-3">
-                        {calendarEvents
-                          .filter((e) => e.status !== 'discarded' || showDiscardedCalendar)
-                          .map((evt) => {
-                          const hasMatch = Boolean(
-                            evt.matchedProjectId && evt.matchedTaskId
-                          );
-                          const matchedProj = projects.find(
-                            (p) => p.id === evt.matchedProjectId
-                          );
-                          const matchedTsk = tasks.find(
-                            (t) => t.id === evt.matchedTaskId
-                          );
-                          const pick = calendarPicks[evt.id];
-                          const pickedProjectId =
-                            pick?.projectId ?? evt.matchedProjectId ?? '';
-                          const pickedTaskId =
-                            pick?.taskId ?? evt.matchedTaskId ?? '';
-                          const isPending = evt.status === 'pending';
-                          const projectTasks = tasks.filter(
-                            (t) => t.projectId === pickedProjectId
-                          );
+                    {(() => {
+                      const visible = calendarEvents.filter(
+                        (e) => e.status !== 'discarded' || showDiscardedCalendar
+                      );
+                      if (visible.length === 0) return null;
+                      const mondayOf = (date: string) => {
+                        const d = new Date(date + 'T12:00:00-05:00');
+                        const wd = new Intl.DateTimeFormat('en-US', {
+                          timeZone: 'America/Bogota',
+                          weekday: 'short',
+                        }).format(d);
+                        const map: Record<string, number> = { Mon: 0, Tue: 1, Wed: 2, Thu: 3, Fri: 4, Sat: 5, Sun: 6 };
+                        d.setUTCDate(d.getUTCDate() - (map[wd] ?? 0));
+                        return d.toISOString().slice(0, 10);
+                      };
+                      const dayLabel = (date: string) =>
+                        new Date(date + 'T12:00:00-05:00').toLocaleDateString('es-CO', {
+                          weekday: 'long',
+                          day: 'numeric',
+                          month: 'long',
+                          timeZone: 'America/Bogota',
+                        });
+                      const weeks = new Map<string, Map<string, CalendarEvent[]>>();
+                      for (const evt of visible) {
+                        const wk = mondayOf(evt.date);
+                        if (!weeks.has(wk)) weeks.set(wk, new Map());
+                        const days = weeks.get(wk)!;
+                        if (!days.has(evt.date)) days.set(evt.date, []);
+                        days.get(evt.date)!.push(evt);
+                      }
+                      const weekKeys = [...weeks.keys()].sort((a, b) => b.localeCompare(a));
+                      const actionable = (evt: CalendarEvent) =>
+                        evt.status === 'pending' || evt.status === 'unmatched';
+                      const formatDuration = (evt: CalendarEvent) => {
+                        const mins =
+                          evt.durationMinutes ??
+                          (() => {
+                            const [sh, sm] = evt.startTime.split(':').map(Number);
+                            const [eh, em] = evt.endTime.split(':').map(Number);
+                            return eh * 60 + em - (sh * 60 + sm);
+                          })();
+                        const h = Math.floor(mins / 60);
+                        const m = mins % 60;
+                        return (h ? h + ' h' : '') + (h && m ? ' ' : '') + (m ? m + ' min' : '') || '0 min';
+                      };
 
-                          return (
-                            <div
-                              key={evt.id}
-                              className={`bg-white rounded-xl border p-4 flex flex-col gap-2 min-w-0 ${
-                                evt.status === 'confirmed'
-                                  ? 'border-emerald-200 opacity-75'
-                                  : evt.status === 'discarded'
-                                  ? 'border-slate-100 opacity-90'
-                                  : hasMatch
-                                  ? 'border-amber-300'
-                                  : 'border-slate-200'
-                              }`}
-                            >
-                              <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500">
-                                <span className={`font-semibold whitespace-nowrap ${
-                                      evt.status === 'confirmed'
-                                        ? 'text-emerald-700'
-                                        : evt.status === 'discarded'
-                                        ? 'text-slate-400'
-                                        : hasMatch
-                                        ? 'text-amber-700'
-                                        : 'text-slate-500'
-                                    }`}>
-                                  {evt.status === 'confirmed'
-                                    ? '✓ Registrado'
-                                    : evt.status === 'discarded'
-                                    ? 'Descartado'
-                                    : evt.matchSource === 'history'
-                                    ? 'Sugerido (tu historial)'
-                                    : evt.matchSource === 'exact'
-                                    ? 'Coincidencia exacta'
-                                    : evt.matchSource === 'suggested' || evt.matchedProjectId
-                                    ? 'Sugerido'
-                                    : pickedProjectId
-                                    ? 'Proyecto elegido'
-                                    : 'Sin coincidencia'}
-                                  {isPending && evt.confidence && (
-                                    <span className="ml-1 font-normal text-slate-400">
-                                      · confianza{' '}
-                                      {evt.confidence === 'high'
-                                        ? 'alta'
-                                        : evt.confidence === 'medium'
-                                          ? 'media'
-                                          : 'baja'}
-                                    </span>
-                                  )}
+                      return (
+                        <div className="space-y-5" data-testid="calendar-day-view">
+                          <div className="flex flex-wrap items-center justify-between gap-2 bg-white border border-slate-200 rounded-xl px-4 py-3">
+                            <div className="text-xs text-slate-600">
+                              {calendarBatchSummary ? (
+                                <span data-testid="calendar-batch-summary" className="font-semibold text-slate-800">
+                                  {calendarBatchSummary}
                                 </span>
-                                <span aria-hidden="true">·</span>
-                                <span className="font-mono tabular-nums whitespace-nowrap">
-                                  {evt.date} · {evt.startTime} - {evt.endTime}
-                                </span>
-                                <h4 className="text-sm font-bold text-slate-900 break-words min-w-0">
-                                  {evt.title}
-                                </h4>
-                              </div>
-                              {hasMatch && isPending && (
-                                <p className="text-xs text-slate-600">
-                                  Coincidencia:{' '}
-                                  <span className="font-semibold">
-                                    {matchedProj?.name}
-                                  </span>{' '}
-                                  / {matchedTsk?.name}
-                                </p>
-                              )}
-
-                              {isPending && (
-                                <div className="flex flex-wrap items-center gap-2 pt-1">
-                                  {(
-                                    <>
-                                      <ProjectSearchPicker
-                                        projects={projects}
-                                        value={pickedProjectId}
-                                        onChange={(projectId) =>
-                                          setCalendarPicks((prev) => ({
-                                            ...prev,
-                                            [evt.id]: { projectId, taskId: '' },
-                                          }))
-                                        }
-                                      />
-                                      <select
-                                        value={pickedTaskId}
-                                        disabled={!pickedProjectId}
-                                        onChange={(e) =>
-                                          setCalendarPicks((prev) => ({
-                                            ...prev,
-                                            [evt.id]: {
-                                              projectId: pickedProjectId,
-                                              taskId: e.target.value,
-                                            },
-                                          }))
-                                        }
-                                        className="w-full sm:w-56 min-w-0 text-xs border border-slate-200 rounded-lg px-2 py-1.5 bg-white disabled:bg-slate-50 disabled:text-slate-400"
-                                      >
-                                        <option value="">
-                                          {pickedProjectId ? 'General' : 'Elige un proyecto primero'}
-                                        </option>
-                                        {projectTasks.map((t) => (
-                                          <option key={t.id} value={t.id}>
-                                            {t.name}
-                                          </option>
-                                        ))}
-                                      </select>
-                                    </>
-                                  )}
-                                  <div className="flex flex-wrap items-center gap-2 sm:ml-auto">
-                                    <button
-                                      disabled={!pickedProjectId}
-                                      title={!pickedProjectId ? 'Selecciona un proyecto para confirmar' : undefined}
-                                      onClick={async () => {
-                                        const res = await confirmCalendarSuggestion(
-                                              evt.id,
-                                              undefined,
-                                              pickedProjectId,
-                                              pickedTaskId
-                                            );
-                                        if (!res.success && res.error) {
-                                          showToast('error', res.error);
-                                        } else {
-                                          showToast(
-                                            'success',
-                                            'Evento registrado como entrada de tiempo.'
-                                          );
-                                        }
-                                      }}
-                                      className="bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed text-white px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer flex items-center gap-1"
-                                    >
-                                      <Check className="w-3.5 h-3.5" />
-                                      Confirmar
-                                    </button>
-                                    {(
-                                      <button
-                                        disabled={!pickedProjectId}
-                                        title={
-                                          !pickedProjectId
-                                            ? 'Selecciona un proyecto del catálogo para crear la tarea'
-                                            : undefined
-                                        }
-                                        onClick={() => void createTaskFromCalendarEvent(evt)}
-                                        className="bg-emerald-50 hover:bg-emerald-100 disabled:opacity-50 disabled:cursor-not-allowed text-emerald-700 border border-emerald-200 px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer flex items-center gap-1"
-                                      >
-                                        <CalendarPlus className="w-3.5 h-3.5" />
-                                        Crear tarea
-                                      </button>
-                                    )}
-                                    <button
-                                      onClick={async () => {
-                                        const res = await discardCalendarSuggestion(evt.id);
-                                        if (!res.success && res.error) showToast('error', res.error);
-                                      }}
-                                      className="bg-white hover:bg-slate-50 text-slate-500 border border-slate-200 px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer inline-flex items-center gap-1"
-                                    >
-                                      <Trash2 className="w-3.5 h-3.5" />
-                                      Descartar
-                                    </button>
-                                  </div>
-                                </div>
-                              )}
-                              {evt.status === 'discarded' && (
-                                <div className="flex justify-end pt-1">
-                                  <button
-                                    type="button"
-                                    onClick={async () => {
-                                      const res = await restoreCalendarSuggestion(evt.id);
-                                      if (res.success) showToast('success', 'Evento restaurado.');
-                                      else if (res.error) showToast('error', res.error);
-                                    }}
-                                    className="bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer"
-                                  >
-                                    Restaurar
-                                  </button>
-                                </div>
-                              )}
-
-                              {isPending && !hasMatch && !pickedProjectId && (
-                                <p className="text-[11px] text-slate-400">
-                                  Sin proyecto sugerido. Busca y elige el proyecto real del catálogo para confirmar o crear la tarea.
-                                </p>
+                              ) : (
+                                'Confirma los eventos pendientes que ya tienen proyecto. Sin tarea se usa General.'
                               )}
                             </div>
-                          );
-                        })}
-                      </div>
-                    )}
+                            <button
+                              type="button"
+                              data-testid="confirm-week"
+                              disabled={calendarBatchBusy || !visible.some(actionable)}
+                              onClick={() => void runCalendarBatch(visible, 'Semana')}
+                              className="bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed text-white px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer"
+                            >
+                              Confirmar semana
+                            </button>
+                          </div>
+
+                          {weekKeys.map((wk) => {
+                            const days = weeks.get(wk)!;
+                            const dayKeys = [...days.keys()].sort((a, b) => b.localeCompare(a));
+                            return (
+                              <div key={wk} className="space-y-3">
+                                <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-400">
+                                  Semana del {dayLabel(wk)}
+                                </p>
+                                {dayKeys.map((day) => {
+                                  const dayEvents = [...days.get(day)!].sort((a, b) =>
+                                    a.startTime.localeCompare(b.startTime)
+                                  );
+                                  return (
+                                    <section
+                                      key={day}
+                                      className="space-y-2"
+                                      data-testid="calendar-day"
+                                      data-date={day}
+                                    >
+                                      <div className="flex items-center justify-between gap-2">
+                                        <h4 className="text-sm font-bold text-slate-800 capitalize">{dayLabel(day)}</h4>
+                                        <button
+                                          type="button"
+                                          data-testid="confirm-day"
+                                          disabled={calendarBatchBusy || !dayEvents.some(actionable)}
+                                          onClick={() => void runCalendarBatch(dayEvents, dayLabel(day))}
+                                          className="border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 disabled:opacity-50 disabled:cursor-not-allowed text-emerald-700 px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer"
+                                        >
+                                          Confirmar día
+                                        </button>
+                                      </div>
+                                      {dayEvents.map((evt) => {
+                                        const matchedProj = projects.find((p) => p.id === evt.matchedProjectId);
+                                        const matchedTsk = tasks.find((t) => t.id === evt.matchedTaskId);
+                                        const pick = calendarPicks[evt.id];
+                                        const pickedProjectId = pick?.projectId ?? evt.matchedProjectId ?? '';
+                                        const pickedTaskId = pick?.taskId ?? evt.matchedTaskId ?? '';
+                                        const editable = actionable(evt);
+                                        const projectTasks = tasks.filter((t) => t.projectId === pickedProjectId);
+                                        const registeredEntry =
+                                          evt.registered ||
+                                          (() => {
+                                            const entry = entries.find(
+                                              (e) => e.calendarEventId === evt.id && e.userId === activeUser?.id
+                                            );
+                                            if (!entry) return null;
+                                            return {
+                                              hours: Math.round((entry.durationMinutes / 60) * 100) / 100,
+                                              project: projects.find((p) => p.id === entry.projectId)?.name || '',
+                                              task: tasks.find((t) => t.id === entry.taskId)?.name || '',
+                                            };
+                                          })();
+                                        const statusLabel =
+                                          evt.status === 'confirmed'
+                                            ? 'Registrado'
+                                            : evt.status === 'discarded'
+                                              ? 'Descartado'
+                                              : evt.status === 'locked'
+                                                ? 'Bloqueado'
+                                                : !pickedProjectId
+                                                  ? 'Sin coincidencia'
+                                                  : 'Pendiente';
+                                        const statusClass =
+                                          statusLabel === 'Registrado'
+                                            ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                            : statusLabel === 'Descartado'
+                                              ? 'bg-slate-50 text-slate-500 border-slate-200'
+                                              : statusLabel === 'Bloqueado'
+                                                ? 'bg-rose-50 text-rose-700 border-rose-200'
+                                                : statusLabel === 'Sin coincidencia'
+                                                  ? 'bg-slate-50 text-slate-600 border-slate-200'
+                                                  : 'bg-amber-50 text-amber-700 border-amber-200';
+                                        const sourceLabel =
+                                          evt.matchSource === 'history'
+                                            ? 'tu historial'
+                                            : evt.matchSource === 'exact'
+                                              ? 'coincidencia exacta'
+                                              : evt.matchSource === 'admin_rule'
+                                                ? 'regla de Admin'
+                                                : evt.matchSource === 'user_rule'
+                                                  ? 'tu regla'
+                                                  : evt.matchSource === 'suggested'
+                                                    ? 'sugerido'
+                                                    : '';
+
+                                        return (
+                                          <div
+                                            key={evt.id}
+                                            data-testid="calendar-event"
+                                            data-status={statusLabel}
+                                            className={
+                                              'bg-white rounded-xl border p-4 flex flex-col gap-2 min-w-0 ' +
+                                              (evt.status === 'confirmed'
+                                                ? 'border-emerald-200'
+                                                : evt.status === 'discarded'
+                                                  ? 'border-slate-100 opacity-90'
+                                                  : 'border-slate-200')
+                                            }
+                                          >
+                                            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500">
+                                              <span
+                                                className={'font-semibold whitespace-nowrap border rounded-full px-2 py-0.5 ' + statusClass}
+                                              >
+                                                {statusLabel}
+                                              </span>
+                                              {editable && evt.confidence && evt.matchedProjectId && (
+                                                <span className="text-slate-400 whitespace-nowrap">
+                                                  confianza{' '}
+                                                  {evt.confidence === 'high'
+                                                    ? 'alta'
+                                                    : evt.confidence === 'medium'
+                                                      ? 'media'
+                                                      : 'baja'}
+                                                  {sourceLabel ? ' · ' + sourceLabel : ''}
+                                                </span>
+                                              )}
+                                              <span className="font-mono tabular-nums whitespace-nowrap">
+                                                {evt.startTime} - {evt.endTime} · {formatDuration(evt)}
+                                              </span>
+                                              <h5 className="text-sm font-bold text-slate-900 break-words min-w-0">
+                                                {evt.title}
+                                              </h5>
+                                            </div>
+
+                                            {evt.status === 'confirmed' && registeredEntry && (
+                                              <p className="text-xs text-emerald-800" data-testid="registered-detail">
+                                                Registrado: {registeredEntry.hours} h en{' '}
+                                                <span className="font-semibold">{registeredEntry.project}</span>
+                                                {registeredEntry.task ? ' / ' + registeredEntry.task : ''}
+                                              </p>
+                                            )}
+                                            {evt.status === 'locked' && (
+                                              <p className="text-xs text-rose-700">
+                                                Período cerrado: este evento ya no se puede registrar sin apertura del Admin.
+                                              </p>
+                                            )}
+                                            {editable && evt.matchedProjectId && (
+                                              <p className="text-xs text-slate-600">
+                                                Sugerido:{' '}
+                                                <span className="font-semibold">{matchedProj?.name}</span>
+                                                {matchedTsk ? ' / ' + matchedTsk.name : ' / General'}
+                                              </p>
+                                            )}
+
+                                            {editable && (
+                                              <div className="flex flex-wrap items-center gap-2 pt-1">
+                                                <ProjectSearchPicker
+                                                  projects={projects}
+                                                  value={pickedProjectId}
+                                                  onChange={(projectId) =>
+                                                    setCalendarPicks((prev) => ({
+                                                      ...prev,
+                                                      [evt.id]: { projectId, taskId: '' },
+                                                    }))
+                                                  }
+                                                />
+                                                <select
+                                                  value={pickedTaskId}
+                                                  disabled={!pickedProjectId}
+                                                  onChange={(e) =>
+                                                    setCalendarPicks((prev) => ({
+                                                      ...prev,
+                                                      [evt.id]: {
+                                                        projectId: pickedProjectId,
+                                                        taskId: e.target.value,
+                                                      },
+                                                    }))
+                                                  }
+                                                  className="w-full sm:w-56 min-w-0 text-xs border border-slate-200 rounded-lg px-2 py-1.5 bg-white disabled:bg-slate-50 disabled:text-slate-400"
+                                                >
+                                                  <option value="">
+                                                    {pickedProjectId ? 'General' : 'Elige un proyecto primero'}
+                                                  </option>
+                                                  {projectTasks.map((t) => (
+                                                    <option key={t.id} value={t.id}>
+                                                      {t.name}
+                                                    </option>
+                                                  ))}
+                                                </select>
+                                                <div className="flex flex-wrap items-center gap-2 sm:ml-auto">
+                                                  <button
+                                                    disabled={!pickedProjectId}
+                                                    title={!pickedProjectId ? 'Selecciona un proyecto para confirmar' : undefined}
+                                                    onClick={async () => {
+                                                      const res = await confirmCalendarSuggestion(
+                                                        evt.id,
+                                                        undefined,
+                                                        pickedProjectId,
+                                                        pickedTaskId
+                                                      );
+                                                      if (!res.success && res.error) {
+                                                        showToast('error', res.error);
+                                                      } else {
+                                                        showToast('success', 'Evento registrado como entrada de tiempo.');
+                                                      }
+                                                    }}
+                                                    className="bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed text-white px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer flex items-center gap-1"
+                                                  >
+                                                    <Check className="w-3.5 h-3.5" />
+                                                    Confirmar
+                                                  </button>
+                                                  <button
+                                                    disabled={!pickedProjectId}
+                                                    title={
+                                                      !pickedProjectId
+                                                        ? 'Selecciona un proyecto del catálogo para crear la tarea'
+                                                        : undefined
+                                                    }
+                                                    onClick={() => void createTaskFromCalendarEvent(evt)}
+                                                    className="bg-emerald-50 hover:bg-emerald-100 disabled:opacity-50 disabled:cursor-not-allowed text-emerald-700 border border-emerald-200 px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer flex items-center gap-1"
+                                                  >
+                                                    <CalendarPlus className="w-3.5 h-3.5" />
+                                                    Crear tarea
+                                                  </button>
+                                                  <button
+                                                    onClick={async () => {
+                                                      const res = await discardCalendarSuggestion(evt.id);
+                                                      if (!res.success && res.error) showToast('error', res.error);
+                                                    }}
+                                                    className="bg-white hover:bg-slate-50 text-slate-500 border border-slate-200 px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer inline-flex items-center gap-1"
+                                                  >
+                                                    <Trash2 className="w-3.5 h-3.5" />
+                                                    Descartar
+                                                  </button>
+                                                </div>
+                                              </div>
+                                            )}
+                                            {evt.status === 'discarded' && (
+                                              <div className="flex justify-end pt-1">
+                                                <button
+                                                  type="button"
+                                                  onClick={async () => {
+                                                    const res = await restoreCalendarSuggestion(evt.id);
+                                                    if (res.success) showToast('success', 'Evento restaurado.');
+                                                    else if (res.error) showToast('error', res.error);
+                                                  }}
+                                                  className="bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer"
+                                                >
+                                                  Restaurar
+                                                </button>
+                                              </div>
+                                            )}
+                                            {editable && !pickedProjectId && (
+                                              <p className="text-[11px] text-slate-400">
+                                                Sin proyecto sugerido. Busca y elige el proyecto real del catálogo para confirmar o crear la tarea.
+                                              </p>
+                                            )}
+                                          </div>
+                                        );
+                                      })}
+                                    </section>
+                                  );
+                                })}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      );
+                    })()}
                   </div>
                 </div>
               ) : (
@@ -3733,6 +3888,7 @@ export default function App() {
                   ))}
                 </div>
               </div>
+              <AdminPrefixRulesPanel projects={projects} tasks={tasks} />
             </div>
           )}
         </main>

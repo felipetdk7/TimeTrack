@@ -574,7 +574,7 @@ try {
     assert.equal(synced.events.find((e: any) => e.id === 'c-history').status, 'discarded');
 
     const other = (await api(b, 'GET', '/api/calendar/suggestions')).json;
-    assert.ok(other.events.every((e: any) => e.status === 'pending'));
+    assert.ok(other.events.every((e: any) => e.status === 'pending' || e.status === 'unmatched'));
     await api(b, 'DELETE', '/api/calendar/discarded', { all: true });
     await api(b, 'DELETE', '/api/calendar/discarded', { eventId: 'c-history' });
     state = (await api(a, 'GET', '/api/calendar/state')).json;
@@ -589,7 +589,7 @@ try {
     assert.equal((await api(a, 'DELETE', '/api/calendar/discarded', { all: true })).status, 200);
     state = (await api(a, 'GET', '/api/calendar/state')).json;
     assert.deepEqual(state.discardedIds, []);
-    assert.ok(state.events.every((e: any) => e.status === 'pending'));
+    assert.ok(state.events.every((e: any) => e.status === 'pending' || e.status === 'unmatched'));
     assert.deepEqual((await api(b, 'GET', '/api/calendar/state')).json.discardedIds, ['c-none']);
   });
 

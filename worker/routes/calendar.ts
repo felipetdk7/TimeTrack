@@ -7,7 +7,15 @@ import {
   matchEventToCatalog,
   shouldSkipCalendarTitle,
 } from '../lib/calendar-parser';
-import { loadLearnedRules, rememberCalendarMatch, rememberEntryMatchStatements } from '../lib/match-memory';
+import { rememberCalendarMatch, rememberEntryMatchStatements } from '../lib/match-memory';
+import {
+  buildCalendarRows,
+  confirmCalendarEvents,
+  loadDiscardedIds,
+  loadSyncedEvents,
+  validCalendarEventId,
+  type ConfirmSelection,
+} from '../lib/calendar-confirm';
 import {
   entryWriteError,
   estimateColumns,
@@ -146,66 +154,22 @@ calendarRoutes.get('/calendar/suggestions', requireAuth, async (c) => {
     .bind(userId, syncedAt, JSON.stringify(syncedEvents))
     .run();
 
-  return c.json(await buildCalendarResponse(c.env.DB, userId, syncedEvents, syncedAt));
+  return c.json(await buildCalendarResponse(c.env.DB, userId, syncedEvents, syncedAt, c.get('userRole') === 'admin'));
 });
 
 async function discardedEventIds(db: D1Database, userId: string): Promise<string[]> {
-  const rows = await db
-    .prepare('SELECT calendar_event_id FROM calendar_discarded_events WHERE user_id = ? ORDER BY discarded_at, calendar_event_id')
-    .bind(userId)
-    .all<{ calendar_event_id: string }>();
-  return (rows.results || []).map((r) => r.calendar_event_id);
+  return loadDiscardedIds(db, userId);
 }
 
 async function buildCalendarResponse(
   db: D1Database,
   userId: string,
   events: GoogleCalendarEvent[],
-  syncedAt: string | null
+  syncedAt: string | null,
+  isAdmin: boolean
 ) {
-  const catalog = await loadCatalog(db);
-  const learned = await loadLearnedRules(db, userId);
-  const imported = await db
-    .prepare(
-      'SELECT calendar_event_id FROM time_entries WHERE user_id = ? AND calendar_event_id IS NOT NULL'
-    )
-    .bind(userId)
-    .all<{ calendar_event_id: string }>();
-  const importedSet = new Set((imported.results || []).map((r) => r.calendar_event_id));
-  const discardedIds = await discardedEventIds(db, userId);
-  const discarded = new Set(discardedIds);
-
-  const suggestions = [];
-  let registeredCount = 0;
-  for (const evt of events) {
-    if (shouldSkipCalendarTitle(evt.title)) continue;
-    if (importedSet.has(evt.id)) {
-      registeredCount++;
-      continue;
-    }
-    const match = matchEventToCatalog(
-      evt.title,
-      catalog.projects,
-      catalog.tasks,
-      catalog.clients,
-      catalog.rules,
-      learned
-    );
-    suggestions.push({
-      id: evt.id,
-      title: evt.title,
-      date: bogotaDateFromIso(evt.startIso),
-      startTime: bogotaTimeFromIso(evt.startIso),
-      endTime: bogotaTimeFromIso(evt.endIso),
-      matchedProjectId: match.projectId,
-      matchedTaskId: match.taskId,
-      matchSource: match.matchSource,
-      confidence: match.confidence ?? null,
-      status: discarded.has(evt.id) ? ('discarded' as const) : ('pending' as const),
-    });
-  }
-
-  return { events: suggestions, syncedAt, registeredCount, discardedIds };
+  const rows = await buildCalendarRows(db, userId, isAdmin, events);
+  return { ...rows, syncedAt };
 }
 
 // Restores the last synced list after a reload without changing the sync time.
@@ -222,6 +186,7 @@ calendarRoutes.get('/calendar/state', requireAuth, async (c) => {
       syncedAt: null,
       registeredCount: 0,
       discardedIds: await discardedEventIds(c.env.DB, userId),
+      lockDays: null,
     });
   }
   let events: GoogleCalendarEvent[] = [];
@@ -231,7 +196,7 @@ calendarRoutes.get('/calendar/state', requireAuth, async (c) => {
   } catch {
     events = [];
   }
-  return c.json(await buildCalendarResponse(c.env.DB, userId, events, state.last_synced_at));
+  return c.json(await buildCalendarResponse(c.env.DB, userId, events, state.last_synced_at, c.get('userRole') === 'admin'));
 });
 
 function validEventId(value: unknown): value is string {
@@ -420,6 +385,59 @@ calendarRoutes.post('/calendar/confirm', requireAuth, async (c) => {
   return c.json({
     entry: row ? mapEntry(row as Parameters<typeof mapEntry>[0]) : null,
   });
+});
+
+
+// Batch confirm for "Confirmar día" / "Confirmar semana".
+// Body: { events: [{ eventId, projectId?, taskId? }] } or { eventIds: [...] }, optional dryRun.
+calendarRoutes.post('/calendar/confirm-batch', requireAuth, async (c) => {
+  const userId = c.get('userId');
+  const body = await c.req.json<Record<string, unknown>>().catch(() => null);
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return c.json({ error: 'Solicitud inválida.' }, 400);
+  }
+  if (body.dryRun !== undefined && typeof body.dryRun !== 'boolean') {
+    return c.json({ error: 'dryRun debe ser true o false.' }, 400);
+  }
+  const selections: ConfirmSelection[] = [];
+  if (Array.isArray(body.events)) {
+    for (const item of body.events) {
+      if (!item || typeof item !== 'object' || !validCalendarEventId((item as Record<string, unknown>).eventId)) {
+        return c.json({ error: 'Evento de calendario inválido.' }, 400);
+      }
+      const row = item as Record<string, unknown>;
+      if (row.projectId != null && typeof row.projectId !== 'string') {
+        return c.json({ error: 'Proyecto inválido.' }, 400);
+      }
+      if (row.taskId != null && typeof row.taskId !== 'string') {
+        return c.json({ error: 'Tarea inválida.' }, 400);
+      }
+      selections.push({
+        eventId: row.eventId as string,
+        ...(row.projectId !== undefined ? { projectId: row.projectId as string | null } : {}),
+        ...(row.taskId !== undefined ? { taskId: row.taskId as string | null } : {}),
+      });
+    }
+  } else if (Array.isArray(body.eventIds)) {
+    for (const id of body.eventIds) {
+      if (!validCalendarEventId(id)) return c.json({ error: 'Evento de calendario inválido.' }, 400);
+      selections.push({ eventId: id });
+    }
+  } else {
+    return c.json({ error: 'Indica events o eventIds.' }, 400);
+  }
+  if (selections.length === 0 || selections.length > 500) {
+    return c.json({ error: 'Indica entre 1 y 500 eventos.' }, 400);
+  }
+  const synced = await loadSyncedEvents(c.env.DB, userId);
+  const result = await confirmCalendarEvents(
+    c.env.DB,
+    { id: userId, isAdmin: c.get('userRole') === 'admin' },
+    selections,
+    synced.events,
+    { dryRun: body.dryRun === true }
+  );
+  return c.json(result);
 });
 
 calendarRoutes.post('/tasks', requireAuth, async (c) => {

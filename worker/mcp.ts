@@ -2,7 +2,15 @@ import type { D1Database } from '@cloudflare/workers-types';
 import type { Env } from './env';
 import { hashToken, randomId } from './lib/crypto';
 import { matchEventToCatalog, shouldSkipCalendarTitle } from './lib/calendar-parser';
-import { loadLearnedRules, rememberEntryMatchStatements } from './lib/match-memory';
+import { rememberEntryMatchStatements } from './lib/match-memory';
+import { loadMatchInputs } from './lib/match-context';
+import {
+  confirmCalendarEvents,
+  loadRegisteredByEvent,
+  loadSyncedEvents,
+  validCalendarEventId,
+  type ConfirmSelection,
+} from './lib/calendar-confirm';
 import {
   entryWriteError,
   estimateColumns,
@@ -81,12 +89,38 @@ const TOOLS = [
   },
   {
     name: 'timetrack_get_calendar_events',
-    description: 'Lee Google Calendar del dueño del token y devuelve sugerencias de proyecto/tarea.',
+    description: 'Lee Google Calendar del dueño del token y devuelve sugerencias de proyecto/tarea. Cada evento incluye calendar_event_id y registered ({entry_id, hours, project, task} o null).',
     inputSchema: {
       type: 'object',
       properties: {
         days_back: { type: 'integer', minimum: 0, maximum: 31, default: 7, description: 'Días anteriores a hoy. 0 y 0 devuelven solo hoy. Máximo 31.' },
         days_ahead: { type: 'integer', minimum: 0, maximum: 31, default: 7, description: 'Días posteriores a hoy. 0 y 0 devuelven solo hoy. Máximo 31.' },
+      },
+    },
+  },
+  {
+    name: 'timetrack_confirm_events',
+    description: 'Confirma eventos de Google Calendar como registros de tiempo del dueño del token. Usa el proyecto sugerido salvo que se indique otro; sin tarea usa General. Omite eventos ya registrados, descartados, sin proyecto o en período cerrado. Es idempotente por calendar_event_id. dry_run muestra qué se registraría sin escribir.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        event_ids: { type: 'array', items: { type: 'string' }, description: 'Ids de eventos de Google Calendar (calendar_event_id).' },
+        selections: {
+          type: 'array',
+          description: 'Alternativa a event_ids: eventos con proyecto/tarea elegidos.',
+          items: {
+            type: 'object',
+            properties: {
+              event_id: { type: 'string' },
+              project_id: { type: ['string', 'null'] },
+              task_id: { type: ['string', 'null'] },
+            },
+            required: ['event_id'],
+          },
+        },
+        days_back: { type: 'integer', minimum: 0, maximum: 31, default: 7 },
+        days_ahead: { type: 'integer', minimum: 0, maximum: 31, default: 7 },
+        dry_run: { type: 'boolean', default: false },
       },
     },
   },
@@ -104,6 +138,7 @@ const TOOLS = [
         end_time: { type: 'string', description: 'HH:MM' },
         duration_minutes: { type: 'number' },
         notes: { type: 'string' },
+        calendar_event_id: { type: 'string', description: 'Opcional. Id del evento de Google Calendar. Si ya existe un registro de este usuario con ese id, no crea otro y devuelve el existente.' },
         dry_run: { type: 'boolean', default: false, description: 'Si es true, devuelve el registro previsto sin escribir nada.' },
       },
       required: ['project_id', 'date'],
@@ -256,7 +291,13 @@ async function loadCatalog(db: D1Database) {
         .prepare('SELECT id, name, project_id FROM tasks WHERE active = 1')
         .all<{ id: string; name: string; project_id: string }>()
     ).results?.map((t) => ({ id: t.id, name: t.name, projectId: t.project_id })) || [];
-  return { clients, projects, tasks };
+  const rules =
+    (
+      await db
+        .prepare('SELECT pattern, project_id, task_id, priority FROM calendar_rules WHERE active = 1')
+        .all<{ pattern: string; project_id: string | null; task_id: string | null; priority: number }>()
+    ).results?.map((r) => ({ pattern: r.pattern, projectId: r.project_id, taskId: r.task_id, priority: r.priority })) || [];
+  return { clients, projects, tasks, rules };
 }
 
 async function calendarEvents(env: Env, user: TokenUser, args: Record<string, unknown>) {
@@ -288,7 +329,8 @@ async function calendarEvents(env: Env, user: TokenUser, args: Record<string, un
     };
   }
   const catalog = await loadCatalog(env.DB);
-  const learned = await loadLearnedRules(env.DB, user.id);
+  const { learned, context } = await loadMatchInputs(env.DB, user.id);
+  const registeredMap = await loadRegisteredByEvent(env.DB, user.id);
   const out = [];
   for (const evt of events) {
     if (shouldSkipCalendarTitle(evt.title)) continue;
@@ -297,11 +339,17 @@ async function calendarEvents(env: Env, user: TokenUser, args: Record<string, un
       catalog.projects,
       catalog.tasks,
       catalog.clients,
-      [],
-      learned
+      catalog.rules,
+      learned,
+      context
     );
+    const reg = registeredMap.get(evt.id) || null;
     out.push({
       id: evt.id,
+      calendar_event_id: evt.id,
+      registered: reg
+        ? { entry_id: reg.entryId, hours: reg.hours, project: reg.project, task: reg.task }
+        : null,
       title: evt.title,
       date: bogotaDateFromIso(evt.startIso),
       startTime: bogotaTimeFromIso(evt.startIso),
@@ -313,6 +361,95 @@ async function calendarEvents(env: Env, user: TokenUser, args: Record<string, un
     });
   }
   return { events: out };
+}
+
+async function confirmEvents(env: Env, user: TokenUser, args: Record<string, unknown>) {
+  if (args.dry_run !== undefined && typeof args.dry_run !== 'boolean') {
+    return { error: 'dry_run debe ser true o false.' };
+  }
+  const selections: ConfirmSelection[] = [];
+  if (args.event_ids !== undefined) {
+    if (!Array.isArray(args.event_ids) || !args.event_ids.every(validCalendarEventId)) {
+      return { error: 'event_ids debe ser una lista de ids de eventos.' };
+    }
+    for (const id of args.event_ids as string[]) selections.push({ eventId: id });
+  }
+  if (args.selections !== undefined) {
+    if (!Array.isArray(args.selections)) return { error: 'selections debe ser una lista.' };
+    for (const item of args.selections as unknown[]) {
+      if (!item || typeof item !== 'object') return { error: 'Selección inválida.' };
+      const row = item as Record<string, unknown>;
+      if (!validCalendarEventId(row.event_id)) return { error: 'event_id inválido.' };
+      if (row.project_id != null && typeof row.project_id !== 'string') return { error: 'project_id inválido.' };
+      if (row.task_id != null && typeof row.task_id !== 'string') return { error: 'task_id inválido.' };
+      selections.push({
+        eventId: row.event_id,
+        ...(row.project_id !== undefined ? { projectId: row.project_id as string | null } : {}),
+        ...(row.task_id !== undefined ? { taskId: row.task_id as string | null } : {}),
+      });
+    }
+  }
+  if (selections.length === 0 || selections.length > 500) {
+    return { error: 'Indica entre 1 y 500 eventos en event_ids o selections.' };
+  }
+
+  const known = new Map<string, Awaited<ReturnType<typeof fetchCalendarEvents>>[number]>();
+  const synced = await loadSyncedEvents(env.DB, user.id);
+  for (const evt of synced.events) known.set(evt.id, evt);
+
+  let token: string | null = null;
+  try {
+    token = await getValidAccessToken(env, env.DB, user.id);
+  } catch {
+    token = null;
+  }
+  if (token) {
+    const back = calendarDays(args.days_back);
+    const ahead = calendarDays(args.days_ahead);
+    try {
+      const live = await fetchCalendarEvents(
+        token,
+        bogotaDateString(-back) + 'T00:00:00-05:00',
+        bogotaDateString(ahead) + 'T23:59:59-05:00'
+      );
+      for (const evt of live) known.set(evt.id, evt);
+    } catch {
+      // Fall back to the last web sync.
+    }
+  }
+  if (known.size === 0 && !token) {
+    return {
+      error:
+        'Google Calendar no está conectado o la autorización expiró. Vuelve a conectar Google Calendar en la aplicación web de TimeTrack.',
+      needsGoogleAuth: true,
+    };
+  }
+  const result = await confirmCalendarEvents(
+    env.DB,
+    { id: user.id, isAdmin: user.role === 'admin' },
+    selections,
+    [...known.values()],
+    { dryRun: args.dry_run === true }
+  );
+  return {
+    dry_run: result.dryRun,
+    summary: result.summary,
+    counts: result.counts,
+    results: result.results.map((r) => ({
+      calendar_event_id: r.eventId,
+      title: r.title ?? null,
+      result: r.result,
+      reason: r.reason ?? null,
+      ...(r.error ? { error: r.error } : {}),
+      entry_id: r.entryId ?? null,
+      project: r.project ?? null,
+      task: r.task ?? null,
+      date: r.date ?? null,
+      start_time: r.startTime ?? null,
+      end_time: r.endTime ?? null,
+      hours: r.hours ?? null,
+    })),
+  };
 }
 
 async function ensureTask(
@@ -387,6 +524,25 @@ async function logTime(env: Env, user: TokenUser, args: Record<string, unknown>)
     return { error: 'dry_run debe ser true o false.' };
   }
   const dryRun = args.dry_run === true;
+  let calendarEventId: string | null = null;
+  if (args.calendar_event_id !== undefined && args.calendar_event_id !== null && args.calendar_event_id !== '') {
+    if (!validCalendarEventId(args.calendar_event_id)) return { error: 'calendar_event_id inválido.' };
+    calendarEventId = args.calendar_event_id;
+    const dup = await env.DB.prepare(
+      'SELECT * FROM time_entries WHERE user_id = ? AND calendar_event_id = ?'
+    )
+      .bind(user.id, calendarEventId)
+      .first();
+    if (dup) {
+      return {
+        already_registered: true,
+        calendar_event_id: calendarEventId,
+        message: 'Evento ya registrado. No se creó otro registro.',
+        entry: mapEntry(dup as Parameters<typeof mapEntry>[0]),
+        ...(dryRun ? { dry_run: true, canWrite: false } : {}),
+      };
+    }
+  }
 
   // MCP always acts as the owner of the token.
   if (
@@ -496,7 +652,8 @@ async function logTime(env: Env, user: TokenUser, args: Record<string, unknown>)
       durationMinutes: Math.round(durationSeconds / 60),
       durationSeconds,
       notes,
-      source: 'manual',
+      source: calendarEventId ? 'calendar' : 'manual',
+      calendar_event_id: calendarEventId,
       period: { locked, lockDays },
       overlap,
     };
@@ -519,8 +676,8 @@ async function logTime(env: Env, user: TokenUser, args: Record<string, unknown>)
         startedAt,
         endedAt,
         durationSeconds,
-        source: 'manual',
-        calendarEventId: null,
+        source: calendarEventId ? 'calendar' : 'manual',
+        calendarEventId,
       },
       learning
     );
@@ -608,6 +765,11 @@ async function callTool(env: Env, user: TokenUser, name: string, args: Record<st
       const result = await calendarEvents(env, user, args);
       return toolText(result, Boolean((result as { error?: string }).error));
     }
+    case 'timetrack_confirm_events': {
+      const result = await confirmEvents(env, user, args);
+      const dry = (result as { dry_run?: boolean }).dry_run === true;
+      return toolText(result, !dry && Boolean((result as { error?: string }).error));
+    }
     case 'timetrack_log_time': {
       const result = await logTime(env, user, args);
       const dry = (result as { dry_run?: boolean }).dry_run === true;
@@ -660,7 +822,7 @@ export async function handleMcp(request: Request, env: Env): Promise<Response> {
   const callArgs = body.params?.arguments as Record<string, unknown> | undefined;
   const isDryRun =
     method === 'tools/call' &&
-    body.params?.name === 'timetrack_log_time' &&
+    (body.params?.name === 'timetrack_log_time' || body.params?.name === 'timetrack_confirm_events') &&
     callArgs?.dry_run === true;
   await recordTokenUse(env, user, isDryRun);
 

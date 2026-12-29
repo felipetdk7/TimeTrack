@@ -22,7 +22,9 @@ export function describeCalendarSync(
 
 export function calendarEmptySummary(events: Array<{ status: string }>, registeredBeforeSync: number) {
   const discarded = events.filter((e) => e.status === 'discarded').length;
-  const registered = registeredBeforeSync + events.filter((e) => e.status === 'confirmed').length;
-  const pending = events.filter((e) => e.status === 'pending').length;
+  // Registered events are now listed with status "registered" (or "confirmed" in the UI).
+  const registeredInList = events.filter((e) => e.status === 'confirmed' || e.status === 'registered').length;
+  const registered = Math.max(registeredBeforeSync, registeredInList);
+  const pending = events.filter((e) => e.status === 'pending' || e.status === 'unmatched' || e.status === 'locked').length;
   return { total: discarded + registered + pending, discarded, registered, pending };
 }

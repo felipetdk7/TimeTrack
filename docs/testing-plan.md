@@ -21,6 +21,7 @@ npx wrangler dev --local --ip 127.0.0.1 --port 8799 --var ENVIRONMENT:developmen
 node scripts/mcp.test.mjs
 node scripts/task-order.test.mjs  # orden de tarjetas; solo Worker y D1 locales
 npm run test:ux-block1       # D1 en memoria y Google Calendar simulado
+npm run test:ux-block2       # bloque 2: vista por día, confirmación por lote, reglas y MCP
 
 # Base aislada para las pruebas HTTP
 npx wrangler d1 migrations apply timetrack-tif-db --local --env="" --persist-to /tmp/timetrack-test
@@ -253,6 +254,30 @@ Pruebas manuales de interfaz:
 - Una tarea sin estimación muestra **Sin estimado** y conserva **Reg: Xh**.
 
 `scripts/mcp.test.mjs` también comprueba la tarea `General`, la ausencia de estimado, `dry_run` y el fallo por cruce de horario; acepta `TIMETRACK_TEST_URL` y `TIMETRACK_TEST_PERSIST`.
+
+### M5. Bloque 2 de UX: confirmar desde el calendario (P1)
+
+Archivo principal: `scripts/ux-block2.test.ts` (D1 en memoria, Google Calendar simulado). Comando: `npm run test:ux-block2`.
+
+| Cambio | Comprobaciones |
+| --- | --- |
+| Migración `0007` | Aditiva: crea `calendar_admin_prefix_rules` y `calendar_user_contains_rules` vacías. Entradas, reglas aprendidas y tareas existentes quedan iguales; `PRAGMA foreign_key_check` sin errores. |
+| Vista por día | `GET /api/calendar/suggestions` y `GET /api/calendar/state` devuelven también los eventos ya registrados, con `status` `registered`, `discarded`, `locked`, `unmatched` o `pending`, `durationMinutes` y `registered: {entryId, hours, project, task}`. Orden: más reciente primero. |
+| Confirmar día / semana | `POST /api/calendar/confirm-batch` con `events: [{eventId, projectId?, taskId?}]` o `eventIds`. Registra los pendientes con proyecto (`General` si no hay tarea), respeta el proyecto elegido y omite ya registrados, descartados, sin proyecto, bloqueados y cruces. Devuelve `summary`, por ejemplo "Registrados 2 · Omitidos 1 sin proyecto · 1 descartado". `dryRun` no escribe. |
+| Idempotencia | Repetir el mismo lote, confirmar uno a uno un evento ya registrado o repetir por MCP no crea otra entrada: índice único `(user_id, calendar_event_id)` y comprobación previa por evento. Cada evento se escribe en su propio lote de D1. |
+| MCP | `timetrack_get_calendar_events` incluye `calendar_event_id` y `registered: {entry_id, hours, project, task} | null`. Nueva herramienta `timetrack_confirm_events` con `event_ids` o `selections`, `days_back`, `days_ahead` y `dry_run`. `timetrack_log_time` acepta `calendar_event_id`; si ya existe un registro de ese usuario con ese id devuelve el existente con `already_registered: true` sin escribir. |
+| Reglas de prefijo de Admin | `/api/admin/calendar-prefix-rules` (GET, POST, PUT, DELETE) solo para Admin (empleado 403, sin sesión 401). Prefijo duplicado 409, proyecto inexistente 400. |
+| Mis reglas | `/api/calendar/my-rules` lista reglas aprendidas y propias (`contains`), permite agregar, editar (incluido cambiar tipo) y eliminar solo las del usuario. |
+| Prioridad de matching | Historial exacto del usuario > regla propia "contiene" > coincidencia exacta del catálogo > regla de prefijo de Admin (confianza alta) > historial normalizado (confianza media) > prefijo del historial > puntaje por palabras clave > sin coincidencia. |
+| Historial normalizado | "Validaciones SEO (conexiones y accesos)" coincide con la regla aprendida "validaciones seo" o con descripciones/tareas de entradas anteriores del mismo usuario, hacia TIF-GENERAL, confianza media. Sin ese historial sigue sin coincidencia. Se ignoran sufijos entre paréntesis, puntuación y tildes. |
+
+Pruebas manuales de interfaz (Worker local con D1 aislada):
+
+- Google Calendar agrupa por día, semana más reciente primero, con **Confirmar semana** arriba y **Confirmar día** por día.
+- **Confirmar día** muestra el resumen y las filas pasan a **Registrado** con horas, proyecto y tarea. **Confirmar semana** registra el resto de pendientes con proyecto.
+- Repetir **Confirmar semana** o recargar no duplica; el resumen indica los ya registrados, bloqueados y descartados.
+- **Mostrar descartados** sigue mostrando **Descartado** con **Restaurar**.
+- Admin agrega, edita y elimina una regla "ATT -" en Configuración. Cada usuario ve, agrega, edita y elimina reglas en **Mis reglas**.
 
 ## 7. Pruebas E2E (por ejemplo, Playwright)
 
