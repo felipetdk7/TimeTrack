@@ -15,6 +15,10 @@ Welcome to **TimeTrack**. This file provides quick instructions and operating ru
 - **Build Production:** `npm run build`
 - **Development Server:** `npm run dev` (Port 3000, host `0.0.0.0`)
 
+## Testing and Security
+- **Testing plan:** [docs/testing-plan.md](./docs/testing-plan.md) (planned tests, priorities, fixtures, and CI).
+- **Final security audit:** [docs/security-audit-checklist.md](./docs/security-audit-checklist.md) (complete before going live on `timetrack.tifagency.com`).
+
 ## Key Rules & Invariants
 1. **Timezone:** Always calculate and format dates and times in `America/Bogota` (GMT-5). Never use raw browser UTC or local time strings directly.
 2. **Tokens:** OAuth tokens for Google Calendar and Google Sheets must remain in memory (`cachedAccessToken`). Never store them in `localStorage`.

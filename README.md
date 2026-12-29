@@ -95,6 +95,8 @@ Si estás abriendo este repositorio utilizando un agente de desarrollo o harness
 
 - **[PROJECT.md](./PROJECT.md)**: Especificación técnica completa, arquitectura, reglas de negocio e invariantes del sistema.
 - **[AGENTS.md](./AGENTS.md)**: Instrucciones rápidas y comandos para agentes.
+- **[docs/testing-plan.md](./docs/testing-plan.md)**: Plan de pruebas, prioridades y CI propuesto.
+- **[docs/security-audit-checklist.md](./docs/security-audit-checklist.md)**: Lista de verificación para la auditoría de seguridad final.
 
 ---
 
