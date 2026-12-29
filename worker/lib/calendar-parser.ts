@@ -81,10 +81,13 @@ export type LearnedRule = {
   taskId: string | null;
 };
 
+export type MatchConfidence = 'high' | 'medium' | 'low';
+
 export type CatalogMatch = {
   projectId?: string;
   taskId?: string;
   matchSource?: MatchSource;
+  confidence?: MatchConfidence;
 };
 
 export function normalizeCalendarText(value: string): string {
@@ -227,7 +230,7 @@ function taskNamed(tasks: CatalogTask[], projectId: string, taskName: string) {
  * Returns {} when there is no clear match, so the UI leaves the project blank.
  * Never picks a default/first project.
  */
-export function matchEventToCatalog(
+function findEventMatch(
   title: string,
   projects: CatalogProject[],
   tasks: CatalogTask[],
@@ -250,6 +253,7 @@ export function matchEventToCatalog(
       projectId: exactLearned.projectId,
       taskId: activeTask(exactLearned.taskId, exactLearned.projectId) ? exactLearned.taskId! : undefined,
       matchSource: 'history',
+      confidence: 'high',
     };
   }
 
@@ -338,7 +342,12 @@ export function matchEventToCatalog(
 
   if (list.length === 1) {
     const task = taskNamed(tasks, list[0].id, taskName);
-    return { projectId: list[0].id, taskId: task?.id, matchSource: 'suggested' };
+    return {
+      projectId: list[0].id,
+      taskId: task?.id,
+      matchSource: 'suggested',
+      confidence: task || projectAreaScore(list[0].name, titleNorm) >= 10 ? 'medium' : 'low',
+    };
   }
 
   const scored = list
@@ -346,7 +355,23 @@ export function matchEventToCatalog(
     .sort((a, b) => b.score - a.score);
   if (scored[0].score > 0 && scored[0].score > (scored[1]?.score ?? 0)) {
     const task = taskNamed(tasks, scored[0].p.id, taskName);
-    return { projectId: scored[0].p.id, taskId: task?.id, matchSource: 'suggested' };
+    return {
+      projectId: scored[0].p.id,
+      taskId: task?.id,
+      matchSource: 'suggested',
+      confidence: scored[0].score >= 10 ? 'medium' : 'low',
+    };
   }
   return {};
+}
+
+export function matchEventToCatalog(
+  ...args: Parameters<typeof findEventMatch>
+): CatalogMatch {
+  const match = findEventMatch(...args);
+  if (!match.projectId || !match.matchSource) return {};
+  if (match.confidence) return match;
+  const confidence: MatchConfidence =
+    match.matchSource === 'exact' ? 'high' : match.matchSource === 'history' ? 'medium' : 'low';
+  return { ...match, confidence };
 }

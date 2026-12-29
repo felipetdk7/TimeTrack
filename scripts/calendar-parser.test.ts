@@ -132,6 +132,15 @@ const learnedExact = matchEventToCatalog('BML - Conexión Merchant', tifProjects
 assert(learnedExact.projectId === 'bmldesign' && learnedExact.matchSource === 'history', 'learned exact title beats prefix history and keyword suggestion');
 assert(tm('RM - Publicar About Us').projectId === 'rmweb', 'RM publicar resolves to RM WEB');
 
+// --- Confidence ---
+assert(tm('[BML - Web] Ajustes').confidence === 'high', 'exact match has high confidence');
+assert(learnedExact.confidence === 'high', 'exact history match has high confidence');
+assert(learnedPrefix.confidence === 'medium', 'prefix history match has medium confidence');
+assert(tm('BML - Conexión Merchant').confidence === 'medium', 'keyword suggestion has medium confidence');
+assert(tm('CAP - Facturas').confidence === 'low', 'single-client project without keywords has low confidence');
+const noMatch = tm('Validaciones SEO');
+assert(!noMatch.matchSource && noMatch.confidence === undefined, 'no match has no confidence');
+
 if (process.exitCode) {
   console.error('\nCalendar parser tests failed.');
   process.exit(1);

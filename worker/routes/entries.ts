@@ -10,6 +10,13 @@ import {
 } from '../lib/entries-logic';
 import { bogotaDateFromIso, bogotaTimeFromIso } from '../lib/bogota';
 import { randomId } from '../lib/crypto';
+import {
+  entryWriteError,
+  type ResolvedEntryTask,
+  resolveEntryTask,
+  validateEntryTime,
+  writeEntryWithTask,
+} from '../lib/entry-tasks';
 
 export const entriesRoutes = new Hono<{ Bindings: Env; Variables: AppVars }>();
 
@@ -79,14 +86,18 @@ entriesRoutes.post('/entries', requireAuth, async (c) => {
   const body = await c.req.json<{
     userId?: string;
     projectId: string;
-    taskId: string;
+    taskId?: string | null;
+    taskTitle?: string | null;
     date: string;
     startTime: string;
     endTime: string;
     note?: string;
     source?: string;
     calendarEventId?: string;
-  }>();
+  }>().catch(() => null);
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return c.json({ error: 'Solicitud inválida.' }, 400);
+  }
 
   const requesterId = c.get('userId');
   const role = c.get('userRole');
@@ -103,6 +114,25 @@ entriesRoutes.post('/entries', requireAuth, async (c) => {
       },
       400
     );
+  }
+
+  const validation = validateEntryTime(body.date, body.startTime, body.endTime);
+  if (validation) return c.json({ error: validation }, 400);
+  const source = body.source || 'manual';
+  if (!['timer', 'manual', 'calendar'].includes(source)) {
+    return c.json({ error: 'Origen de registro inválido.' }, 400);
+  }
+  if (body.note != null && typeof body.note !== 'string') {
+    return c.json({ error: 'Nota inválida.' }, 400);
+  }
+  if (body.calendarEventId != null && typeof body.calendarEventId !== 'string') {
+    return c.json({ error: 'Evento de calendario inválido.' }, 400);
+  }
+  if (entryUserId !== requesterId) {
+    const target = await c.env.DB.prepare('SELECT id FROM users WHERE id = ? AND active = 1')
+      .bind(entryUserId)
+      .first();
+    if (!target) return c.json({ error: 'Usuario no encontrado.' }, 404);
   }
 
   const slices = await allEntrySlices(c.env.DB, entryUserId, 'employee');
@@ -135,26 +165,30 @@ entriesRoutes.post('/entries', requireAuth, async (c) => {
     }
   }
 
+  const task = await resolveEntryTask(c.env.DB, {
+    userId: requesterId,
+    projectId: body.projectId,
+    taskId: body.taskId,
+    taskTitle: body.taskTitle,
+  });
+  if (task.error !== undefined) return c.json({ error: task.error }, task.status);
+
   const id = randomId('entry');
-  await c.env.DB.prepare(
-    `INSERT INTO time_entries (
-      id, user_id, project_id, task_id, description, started_at, ended_at,
-      duration_seconds, is_running, source, calendar_event_id
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`
-  )
-    .bind(
+  try {
+    await writeEntryWithTask(c.env.DB, task, {
       id,
-      entryUserId,
-      body.projectId,
-      body.taskId,
-      body.note || '',
+      userId: entryUserId,
+      projectId: body.projectId,
+      description: body.note || '',
       startedAt,
       endedAt,
       durationSeconds,
-      body.source || 'manual',
-      body.calendarEventId || null
-    )
-    .run();
+      source,
+      calendarEventId: body.calendarEventId || null,
+    });
+  } catch (error) {
+    return c.json({ error: entryWriteError(error) }, 400);
+  }
 
   const row = await c.env.DB.prepare('SELECT * FROM time_entries WHERE id = ?')
     .bind(id)
@@ -170,7 +204,7 @@ entriesRoutes.patch('/entries/:id', requireAuth, async (c) => {
     endTime?: string;
     note?: string;
     projectId?: string;
-    taskId?: string;
+    taskId?: string | null;
   }>();
 
   const existing = await c.env.DB.prepare('SELECT * FROM time_entries WHERE id = ?')
@@ -216,28 +250,47 @@ entriesRoutes.patch('/entries/:id', requireAuth, async (c) => {
     return c.json({ error: 'Cruce con otra entrada.' }, 400);
   }
 
+  const clearTask = body.taskId === null || body.taskId === '';
+  let generalTask: ResolvedEntryTask | null = null;
+  if (clearTask) {
+    const timeError = validateEntryTime(date, startTime, endTime);
+    if (timeError) return c.json({ error: timeError }, 400);
+    const resolved = await resolveEntryTask(c.env.DB, {
+      userId: requesterId,
+      projectId: body.projectId || existing.project_id,
+    });
+    if (resolved.error !== undefined) {
+      return c.json({ error: resolved.error }, resolved.status);
+    }
+    generalTask = resolved;
+  }
+
   const { startedAt, endedAt, durationSeconds } = entryTimesToIso(
     date,
     startTime,
     endTime
   );
 
-  await c.env.DB.prepare(
+  const update = c.env.DB.prepare(
     `UPDATE time_entries SET
-      project_id = ?, task_id = ?, description = ?, started_at = ?, ended_at = ?,
-      duration_seconds = ?, updated_at = datetime('now')
+      project_id = ?, task_id = ${generalTask ? generalTask.expr : '?'}, description = ?,
+      started_at = ?, ended_at = ?, duration_seconds = ?, updated_at = datetime('now')
      WHERE id = ?`
   )
     .bind(
       body.projectId || existing.project_id,
-      body.taskId || existing.task_id,
+      ...(generalTask ? generalTask.params : [body.taskId || existing.task_id]),
       body.note ?? existing.description,
       startedAt,
       endedAt,
       durationSeconds,
       id
-    )
-    .run();
+    );
+  if (generalTask) {
+    await c.env.DB.batch([...generalTask.writes(c.env.DB), update]);
+  } else {
+    await update.run();
+  }
 
   const row = await c.env.DB.prepare('SELECT * FROM time_entries WHERE id = ?')
     .bind(id)

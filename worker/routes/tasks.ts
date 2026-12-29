@@ -181,11 +181,15 @@ taskRoutes.patch('/tasks/:id', requireAuth, async (c) => {
   }
   if ('estimatedHours' in body) {
     const hours = body.estimatedHours;
-    if (typeof hours !== 'number' || !Number.isFinite(hours) || hours < 0) {
-      return c.json({ error: 'Horas estimadas inválidas.' }, 400);
+    if (hours === null) {
+      sets.push('estimated_hours = 0', 'unestimated = 1');
+    } else {
+      if (typeof hours !== 'number' || !Number.isFinite(hours) || hours < 0) {
+        return c.json({ error: 'Horas estimadas inválidas.' }, 400);
+      }
+      sets.push('estimated_hours = ?', 'unestimated = 0');
+      values.push(hours);
     }
-    sets.push('estimated_hours = ?');
-    values.push(hours);
   }
 
   const permissionClause = isAdmin ? '' : ` AND ${PERMISSION}`;

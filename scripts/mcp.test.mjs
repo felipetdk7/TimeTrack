@@ -1,6 +1,11 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 
 import { execSync } from 'node:child_process';
-const base = 'http://127.0.0.1:8799';
+const base = process.env.TIMETRACK_TEST_URL || 'http://127.0.0.1:8799';
+if (!['127.0.0.1', 'localhost', '[::1]'].includes(new URL(base).hostname)) {
+  throw new Error('This test only runs against a local Worker.');
+}
 function cookie(res) {
   const lines = res.headers.getSetCookie?.() || [];
   for (const line of lines) {
@@ -18,7 +23,14 @@ async function login(email) {
   return { status: res.status, cookie: cookie(res) };
 }
 function d1(sql) {
-  return execSync('npx wrangler d1 execute timetrack-tif-db --local --env="" --json --command ' + JSON.stringify(sql), { encoding: 'utf8' });
+  return execFileSync(process.execPath, [
+    'node_modules/wrangler/bin/wrangler.js',
+    'd1', 'execute', 'timetrack-tif-db', '--local', '--env=', '--json',
+    ...(process.env.TIMETRACK_TEST_PERSIST
+      ? ['--persist-to', process.env.TIMETRACK_TEST_PERSIST]
+      : []),
+    '--command', sql,
+  ], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
 }
 const health = await fetch(base + '/api/health');
 console.log('health', health.status);
@@ -75,6 +87,46 @@ console.log('create task idempotent', task2Payload.id === taskPayload.id, task2P
 const log = await mcp({ jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'timetrack_log_time', arguments: { project_id: 'p-test', task_id: taskPayload.id, date: '2026-12-27', start_time: '08:00', end_time: '08:30', notes: 'RM - Publicar About Us' } } }, token);
 const logPayload = JSON.parse(log.json.result.content[0].text);
 console.log('log time', log.status, logPayload.entry?.durationMinutes, logPayload.entry?.userId ? 'has user' : logPayload);
+assert.ok(logPayload.entry, 'MCP log should create an entry');
+{
+  const day = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Bogota' }).format(new Date());
+  const call = async (args) => {
+    const r = await mcp({ jsonrpc: '2.0', id: 20, method: 'tools/call', params: { name: 'timetrack_log_time', arguments: { project_id: 'p-test', date: day, ...args } } }, token);
+    return { isError: r.json.result.isError, ...JSON.parse(r.json.result.content[0].text) };
+  };
+  const logTool = tools.json.result.tools.find((t) => t.name === 'timetrack_log_time');
+  assert.deepEqual(logTool.inputSchema.required, ['project_id', 'date']);
+
+  const defaults = JSON.parse(d1("SELECT estimate_value FROM tasks WHERE id = '" + String(taskPayload.id).replaceAll("'", "''") + "'"));
+  assert.equal(defaults[0].results[0].estimate_value, null);
+
+  const preview = await call({ start_time: '22:00', end_time: '22:30', notes: 'General preview', dry_run: true });
+  assert.equal(preview.isError, false);
+  assert.equal(preview.task.name, 'General');
+  assert.equal(preview.task.willCreate, true);
+  const none = JSON.parse(d1("SELECT id FROM tasks WHERE project_id = 'p-test' AND name = 'General'"));
+  assert.equal(none[0].results.length, 0);
+
+  const general = await call({ start_time: '22:00', end_time: '22:30' });
+  assert.equal(general.isError, false);
+  const generalRows = JSON.parse(d1("SELECT id, assignee_id, estimate_value FROM tasks WHERE project_id = 'p-test' AND name = 'General'"));
+  assert.equal(generalRows[0].results.length, 1);
+  assert.equal(generalRows[0].results[0].id, general.entry.taskId);
+  assert.equal(generalRows[0].results[0].assignee_id, null);
+  assert.equal(generalRows[0].results[0].estimate_value, null);
+
+  const conflict = await call({ task_title: 'Must not remain', start_time: '22:10', end_time: '22:40' });
+  assert.equal(conflict.isError, true);
+  const current = await fetch(base + '/api/auth/me', { headers: { cookie: user.cookie } }).then((r) => r.json());
+  if (current.user?.role !== 'Admin') {
+    const locked = await call({ task_title: 'Must not remain', date: '2020-01-01', start_time: '22:00', end_time: '22:30' });
+    assert.equal(locked.isError, true);
+  }
+  const remaining = JSON.parse(d1("SELECT id FROM tasks WHERE project_id = 'p-test' AND name = 'Must not remain'"));
+  assert.equal(remaining[0].results.length, 0);
+  console.log('assert - optional General task, null estimates, dry run and failed writes');
+}
+
 const week = await mcp({ jsonrpc: '2.0', id: 8, method: 'tools/call', params: { name: 'timetrack_get_week_summary', arguments: { week_start: '2026-12-21' } } }, token);
 const weekPayload = JSON.parse(week.json.result.content[0].text);
 console.log('week', week.status, weekPayload.weekStart, weekPayload.totalMinutes, weekPayload.entries?.length);

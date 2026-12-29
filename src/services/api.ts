@@ -60,8 +60,9 @@ export const api = {
       entries: import('../data/store').TimeEntry[];
       settings: import('../data/store').SystemSettings;
       timer: import('../data/store').TimerState;
+      lastCalendarSync?: string | null;
     }>('/api/bootstrap'),
-  importCatalog: (rows: Array<{ Client: string; Project: string; Task: string }>) =>
+  importCatalog: (rows: Array<{ Client: string; Project: string; Task: string; estimatedHours?: number | null }>) =>
     apiFetch<{ ok: boolean; tasksAdded: number; projectsUpserted: number }>(
       '/api/admin/import-catalog',
       { method: 'POST', body: JSON.stringify({ rows }) }
@@ -153,7 +154,7 @@ export const api = {
     name: string;
     status?: string;
     assigneeId?: string;
-    estimatedHours?: number;
+    estimatedHours?: number | null;
     calendarTitle?: string;
   }) => apiFetch<{ id: string; existed?: boolean }>('/api/tasks', { method: 'POST', body: JSON.stringify(data) }),
   updateTask: (id: string, data: Partial<import('../data/store').Task>) =>
@@ -209,11 +210,30 @@ export const api = {
     apiFetch<{
       events: import('../data/store').CalendarEvent[];
       syncedAt: string;
+      registeredCount?: number;
+      discardedIds?: string[];
     } & { needsGoogleAuth?: boolean }>('/api/calendar/suggestions'),
+  calendarState: () =>
+    apiFetch<{
+      events: import('../data/store').CalendarEvent[];
+      syncedAt: string | null;
+      registeredCount: number;
+      discardedIds: string[];
+    }>('/api/calendar/state'),
+  discardCalendarEvents: (eventIds: string[]) =>
+    apiFetch<{ ok: boolean; discardedIds: string[] }>('/api/calendar/discarded', {
+      method: 'POST',
+      body: JSON.stringify({ eventIds }),
+    }),
+  restoreCalendarEvents: (eventId?: string) =>
+    apiFetch<{ ok: boolean; discardedIds: string[] }>('/api/calendar/discarded', {
+      method: 'DELETE',
+      body: JSON.stringify(eventId === undefined ? { all: true } : { eventId }),
+    }),
   confirmCalendar: (payload: {
     eventId: string;
     projectId: string;
-    taskId: string;
+    taskId?: string;
     date: string;
     startTime: string;
     endTime: string;

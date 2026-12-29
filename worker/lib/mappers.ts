@@ -48,6 +48,7 @@ export function mapTask(
     status: string;
     assignee_id: string | null;
     estimated_hours: number;
+    unestimated?: number;
     can_change_status?: number | null;
   }
 ) {
@@ -60,7 +61,7 @@ export function mapTask(
     projectId: row.project_id,
     name: row.name,
     description: '',
-    estimatedHours: row.estimated_hours,
+    estimatedHours: row.unestimated ? null : row.estimated_hours ?? null,
     assignedTo: row.assignee_id || '',
     status: status as 'To do' | 'In progress' | 'Done',
     canChangeStatus: Boolean(row.can_change_status),

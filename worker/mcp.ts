@@ -2,7 +2,16 @@ import type { D1Database } from '@cloudflare/workers-types';
 import type { Env } from './env';
 import { hashToken, randomId } from './lib/crypto';
 import { matchEventToCatalog, shouldSkipCalendarTitle } from './lib/calendar-parser';
-import { loadLearnedRules, rememberCalendarMatch } from './lib/match-memory';
+import { loadLearnedRules, rememberEntryMatchStatements } from './lib/match-memory';
+import {
+  entryWriteError,
+  estimateColumns,
+  isAbsent,
+  isCalendarDate,
+  resolveEntryTask,
+  validateEntryTime,
+  writeEntryWithTask,
+} from './lib/entry-tasks';
 import { fetchCalendarEvents, getValidAccessToken } from './lib/google';
 import {
   bogotaDateFromIso,
@@ -76,25 +85,26 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        days_back: { type: 'number' },
-        days_ahead: { type: 'number' },
+        days_back: { type: 'integer', minimum: 0, maximum: 31, default: 7, description: 'Días anteriores a hoy. 0 y 0 devuelven solo hoy. Máximo 31.' },
+        days_ahead: { type: 'integer', minimum: 0, maximum: 31, default: 7, description: 'Días posteriores a hoy. 0 y 0 devuelven solo hoy. Máximo 31.' },
       },
     },
   },
   {
     name: 'timetrack_log_time',
-    description: 'Registra tiempo solo para el dueño del token.',
+    description: 'Registra tiempo solo para el dueño del token. Si no se indica tarea, usa la tarea General del proyecto. dry_run muestra lo que se registraría sin escribir.',
     inputSchema: {
       type: 'object',
       properties: {
         project_id: { type: 'string' },
-        task_id: { type: 'string' },
-        task_title: { type: 'string' },
+        task_id: { type: ['string', 'null'], description: 'Opcional. Si se omiten task_id y task_title, se usa la tarea General del proyecto.' },
+        task_title: { type: ['string', 'null'], description: 'Opcional. Si no existe, crea la tarea en el proyecto.' },
         date: { type: 'string', description: 'YYYY-MM-DD' },
         start_time: { type: 'string', description: 'HH:MM' },
         end_time: { type: 'string', description: 'HH:MM' },
         duration_minutes: { type: 'number' },
         notes: { type: 'string' },
+        dry_run: { type: 'boolean', default: false, description: 'Si es true, devuelve el registro previsto sin escribir nada.' },
       },
       required: ['project_id', 'date'],
     },
@@ -107,7 +117,7 @@ const TOOLS = [
       properties: {
         project_id: { type: 'string' },
         title: { type: 'string' },
-        estimated_hours: { type: 'number' },
+        estimated_hours: { type: ['number', 'null'], minimum: 0, description: 'Opcional. Sin este valor la tarea queda sin estimado.' },
       },
       required: ['project_id', 'title'],
     },
@@ -143,9 +153,6 @@ async function authenticate(request: Request, env: Env): Promise<TokenUser | nul
       active: number;
     }>();
   if (!row || row.revoked_at || row.active !== 1) return null;
-  await env.DB.prepare('UPDATE api_tokens SET last_used_at = ? WHERE id = ?')
-    .bind(new Date().toISOString(), row.token_id)
-    .run();
   return { id: row.user_id, role: row.role, tokenId: row.token_id };
 }
 
@@ -153,6 +160,15 @@ function clampLimit(value: unknown, fallback: number, max: number) {
   const n = typeof value === 'number' ? value : Number(value);
   if (!Number.isFinite(n) || n <= 0) return fallback;
   return Math.min(max, Math.floor(n));
+}
+
+function calendarDays(value: unknown) {
+  let n: number;
+  if (typeof value === 'number') n = value;
+  else if (typeof value === 'string' && value.trim() !== '') n = Number(value);
+  else return 7;
+  if (!Number.isFinite(n)) return 7;
+  return Math.min(31, Math.max(0, Math.floor(n)));
 }
 
 function normQuery(value: string) {
@@ -244,8 +260,8 @@ async function loadCatalog(db: D1Database) {
 }
 
 async function calendarEvents(env: Env, user: TokenUser, args: Record<string, unknown>) {
-  const back = clampLimit(args.days_back, 7, 31);
-  const ahead = clampLimit(args.days_ahead, 7, 31);
+  const back = calendarDays(args.days_back);
+  const ahead = calendarDays(args.days_ahead);
   let token: string | null = null;
   try {
     token = await getValidAccessToken(env, env.DB, user.id);
@@ -293,6 +309,7 @@ async function calendarEvents(env: Env, user: TokenUser, args: Record<string, un
       matchedProjectId: match.projectId || '',
       matchedTaskId: match.taskId || '',
       matchSource: match.matchSource || null,
+      confidence: match.confidence || null,
     });
   }
   return { events: out };
@@ -324,9 +341,9 @@ async function ensureTask(
   const id = 'task-' + crypto.randomUUID();
   await db
     .prepare(
-      'INSERT INTO tasks (id, project_id, name, status, assignee_id, estimated_hours, active, created_by) VALUES (?, ?, ?, ?, ?, ?, 1, ?)'
+      'INSERT INTO tasks (id, project_id, name, status, assignee_id, estimated_hours, unestimated, active, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)'
     )
-    .bind(id, projectId, name, 'To do', userId, estimatedHours ?? 8, userId)
+    .bind(id, projectId, name, 'To do', userId, ...estimateColumns(estimatedHours), userId)
     .run();
   return { id, existed: false };
 }
@@ -340,6 +357,13 @@ async function createTask(db: D1Database, userId: string, args: Record<string, u
     .bind(projectId)
     .first();
   if (!project) return { error: 'Proyecto no encontrado.' };
+  if (
+    args.estimated_hours !== undefined &&
+    args.estimated_hours !== null &&
+    (typeof args.estimated_hours !== 'number' || !Number.isFinite(args.estimated_hours) || args.estimated_hours < 0)
+  ) {
+    return { error: 'Horas estimadas inválidas.' };
+  }
   const estimated = typeof args.estimated_hours === 'number' ? args.estimated_hours : undefined;
   const result = await ensureTask(db, userId, projectId, title, estimated);
   return { id: result.id, existed: result.existed, projectId, title };
@@ -358,32 +382,44 @@ async function logTime(env: Env, user: TokenUser, args: Record<string, unknown>)
   if (!projectId || !validDate(date)) {
     return { error: 'project_id y date (YYYY-MM-DD) son obligatorios.' };
   }
-  const project = await env.DB.prepare('SELECT id FROM projects WHERE id = ? AND active = 1')
+  if (!isCalendarDate(date)) return { error: 'Fecha inválida. Usa YYYY-MM-DD.' };
+  if (args.dry_run !== undefined && typeof args.dry_run !== 'boolean') {
+    return { error: 'dry_run debe ser true o false.' };
+  }
+  const dryRun = args.dry_run === true;
+
+  // MCP always acts as the owner of the token.
+  if (
+    (!isAbsent(args.user_id) && args.user_id !== user.id) ||
+    (!isAbsent(args.userId) && args.userId !== user.id)
+  ) {
+    return { error: 'No autorizado para registrar tiempo de otro usuario.' };
+  }
+
+  const project = await env.DB.prepare('SELECT id, name FROM projects WHERE id = ? AND active = 1')
     .bind(projectId)
-    .first();
+    .first<{ id: string; name: string }>();
   if (!project) return { error: 'Proyecto no encontrado.' };
 
-  let taskId = typeof args.task_id === 'string' ? args.task_id : '';
+  const task = await resolveEntryTask(env.DB, {
+    userId: user.id,
+    projectId,
+    taskId: args.task_id,
+    taskTitle: args.task_title,
+    strictProject: true,
+  });
+  if (task.error !== undefined) return { error: task.error };
   const taskTitle = typeof args.task_title === 'string' ? args.task_title.trim() : '';
-  if (taskId) {
-    const task = await env.DB.prepare(
-      'SELECT id FROM tasks WHERE id = ? AND project_id = ? AND active = 1'
-    )
-      .bind(taskId, projectId)
-      .first();
-    if (!task) return { error: 'La tarea no pertenece a ese proyecto.' };
-  } else if (taskTitle) {
-    const created = await ensureTask(env.DB, user.id, projectId, taskTitle);
-    taskId = created.id;
-  } else {
-    return { error: 'Indica task_id o task_title.' };
-  }
 
   let start = typeof args.start_time === 'string' ? args.start_time : '';
   let end = typeof args.end_time === 'string' ? args.end_time : '';
   const duration = typeof args.duration_minutes === 'number' ? args.duration_minutes : Number(args.duration_minutes);
   if (start && !validTime(start)) return { error: 'start_time debe ser HH:MM.' };
   if (end && !validTime(end)) return { error: 'end_time debe ser HH:MM.' };
+  const initialTimeError =
+    (start ? validateEntryTimePart(start, 'start_time') : null) ||
+    (end ? validateEntryTimePart(end, 'end_time') : null);
+  if (initialTimeError) return { error: initialTimeError };
   if (!start && !end && Number.isFinite(duration) && duration > 0) {
     start = '09:00';
     end = minutesToTime(toMinutes(start) + Math.round(duration));
@@ -398,9 +434,15 @@ async function logTime(env: Env, user: TokenUser, args: Record<string, unknown>)
   if (toMinutes(end) <= toMinutes(start)) {
     return { error: 'La hora de fin debe ser posterior a la de inicio.' };
   }
+  const timeError = validateEntryTime(date, start, end);
+  if (timeError) return { error: timeError };
+  if (args.notes !== undefined && args.notes !== null && typeof args.notes !== 'string') {
+    return { error: 'notes debe ser texto.' };
+  }
 
   const lockDays = await loadLockDays(env.DB);
-  if (isEntryLocked(date, lockDays, user.role === 'admin')) {
+  const locked = isEntryLocked(date, lockDays, user.role === 'admin');
+  if (locked && !dryRun) {
     return { error: 'Período cerrado.' };
   }
 
@@ -418,26 +460,80 @@ async function logTime(env: Env, user: TokenUser, args: Record<string, unknown>)
       startTime: bogotaTimeFromIso(row.started_at),
       endTime: bogotaTimeFromIso(row.ended_at),
     })) || [];
-  if (hasOverlap(slices, user.id, date, start, end)) {
+  const overlap = hasOverlap(slices, user.id, date, start, end);
+  if (overlap && !dryRun) {
     return { error: 'Cruce de horario con otra entrada.' };
   }
 
   const { startedAt, endedAt, durationSeconds } = entryTimesToIso(date, start, end);
-  const id = randomId('entry');
   const notes = typeof args.notes === 'string' ? args.notes : '';
-  await env.DB.prepare(
-    'INSERT INTO time_entries (id, user_id, project_id, task_id, description, started_at, ended_at, duration_seconds, is_running, source) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)'
-  )
-    .bind(id, user.id, projectId, taskId, notes, startedAt, endedAt, durationSeconds, 'manual')
-    .run();
 
-  const learnTitle = notes.trim() || taskTitle;
-  if (learnTitle) {
-    await rememberCalendarMatch(env.DB, user.id, learnTitle, projectId, taskId);
+  if (dryRun) {
+    const blockingError = locked
+      ? 'Período cerrado.'
+      : overlap
+        ? 'Cruce de horario con otra entrada.'
+        : null;
+    return {
+      dry_run: true,
+      canWrite: !blockingError,
+      ...(blockingError ? { error: blockingError } : {}),
+      project: { id: project.id, name: project.name },
+      task: {
+        id: task.id,
+        name: task.name,
+        willCreate: task.willCreate,
+        willReactivate: task.willReactivate,
+        ...(task.willCreate
+          ? { assignedTo: task.general ? null : user.id, estimatedHours: null }
+          : {}),
+      },
+      date,
+      start: startedAt,
+      end: endedAt,
+      startTime: start,
+      endTime: end,
+      durationMinutes: Math.round(durationSeconds / 60),
+      durationSeconds,
+      notes,
+      source: 'manual',
+      period: { locked, lockDays },
+      overlap,
+    };
+  }
+
+  const id = randomId('entry');
+  const learnTitle = notes.trim() || (!isAbsent(args.task_id) || taskTitle ? taskTitle : '');
+  const learning = learnTitle
+    ? rememberEntryMatchStatements(env.DB, user.id, learnTitle, projectId, id)
+    : [];
+  try {
+    await writeEntryWithTask(
+      env.DB,
+      task,
+      {
+        id,
+        userId: user.id,
+        projectId,
+        description: notes,
+        startedAt,
+        endedAt,
+        durationSeconds,
+        source: 'manual',
+        calendarEventId: null,
+      },
+      learning
+    );
+  } catch (e) {
+    return { error: entryWriteError(e) };
   }
 
   const row = await env.DB.prepare('SELECT * FROM time_entries WHERE id = ?').bind(id).first();
   return { entry: row ? mapEntry(row as Parameters<typeof mapEntry>[0]) : null };
+}
+
+function validateEntryTimePart(value: string, field: string) {
+  return /^([01]\d|2[0-3]):[0-5]\d$/.test(value) ? null : field + ' debe ser HH:MM.';
 }
 
 function addDays(date: string, days: number) {
@@ -495,6 +591,13 @@ async function weekSummary(db: D1Database, userId: string, args: Record<string, 
   };
 }
 
+async function recordTokenUse(env: Env, user: TokenUser, skip: boolean) {
+  if (skip) return;
+  await env.DB.prepare('UPDATE api_tokens SET last_used_at = ? WHERE id = ?')
+    .bind(new Date().toISOString(), user.tokenId)
+    .run();
+}
+
 async function callTool(env: Env, user: TokenUser, name: string, args: Record<string, unknown>) {
   switch (name) {
     case 'timetrack_list_projects':
@@ -507,7 +610,8 @@ async function callTool(env: Env, user: TokenUser, name: string, args: Record<st
     }
     case 'timetrack_log_time': {
       const result = await logTime(env, user, args);
-      return toolText(result, Boolean((result as { error?: string }).error));
+      const dry = (result as { dry_run?: boolean }).dry_run === true;
+      return toolText(result, !dry && Boolean((result as { error?: string }).error));
     }
     case 'timetrack_create_task': {
       const result = await createTask(env.DB, user.id, args);
@@ -547,11 +651,18 @@ export async function handleMcp(request: Request, env: Env): Promise<Response> {
   try {
     body = await request.json();
   } catch {
+    await recordTokenUse(env, user, false);
     return rpcError(null, -32700, 'JSON inválido', 400);
   }
 
   const id = body.id ?? null;
   const method = body.method || '';
+  const callArgs = body.params?.arguments as Record<string, unknown> | undefined;
+  const isDryRun =
+    method === 'tools/call' &&
+    body.params?.name === 'timetrack_log_time' &&
+    callArgs?.dry_run === true;
+  await recordTokenUse(env, user, isDryRun);
 
   if (method === 'notifications/initialized' || method.startsWith('notifications/')) {
     return new Response(null, { status: 202, headers: CORS });

@@ -4,6 +4,7 @@ import type { Env, AppVars } from '../env';
 import { requireAuth, requireAdmin } from '../middleware/auth';
 import { randomId } from '../lib/crypto';
 import { setSetting } from '../lib/settings';
+import { estimateColumns } from '../lib/entry-tasks';
 
 export const adminRoutes = new Hono<{ Bindings: Env; Variables: AppVars }>();
 
@@ -15,6 +16,12 @@ function normalizeHeader(h: string): string {
     .replace(/\p{M}/gu, '')
     .toLowerCase()
     .trim();
+}
+
+function importedEstimate(value: unknown): number | null {
+  if (value === undefined || value === null || value === '') return null;
+  const n = typeof value === 'number' ? value : parseFloat(String(value).replace(',', '.'));
+  return Number.isFinite(n) && n >= 0 ? n : null;
 }
 
 function parseCatalogCsv(text: string): Array<{
@@ -32,13 +39,17 @@ function parseCatalogCsv(text: string): Array<{
     ['project', 'proyecto'].includes(h)
   );
   const idxTask = headers.findIndex((h) => ['task', 'tarea'].includes(h));
-  const rows: Array<{ client: string; project: string; task: string }> = [];
+  const idxHours = headers.findIndex((h) =>
+    ['horas', 'hours', 'estimado', 'est', 'estimatedhours', 'estimated_hours'].includes(h)
+  );
+  const rows: Array<{ client: string; project: string; task: string; estimatedHours?: number | null }> = [];
   for (let i = 1; i < lines.length; i++) {
     const cols = lines[i].split(/[,;\t]/);
     rows.push({
       client: (cols[idxClient] || 'General').trim(),
       project: (cols[idxProject] || '').trim(),
       task: (cols[idxTask] || '').trim(),
+      estimatedHours: idxHours >= 0 ? importedEstimate(cols[idxHours]) : null,
     });
   }
   return rows.filter((r) => r.project);
@@ -88,7 +99,8 @@ async function upsertProject(
 async function upsertTask(
   db: D1Database,
   projectId: string,
-  name: string
+  name: string,
+  estimatedHours?: number | null
 ): Promise<boolean> {
   if (!name.trim()) return false;
   const existing = await db
@@ -100,29 +112,30 @@ async function upsertTask(
   if (existing) return false;
   await db
     .prepare(
-      `INSERT INTO tasks (id, project_id, name, status, estimated_hours, active)
-       VALUES (?, ?, ?, 'To do', 8, 1)`
+      `INSERT INTO tasks (id, project_id, name, status, estimated_hours, unestimated, active)
+       VALUES (?, ?, ?, 'To do', ?, ?, 1)`
     )
-    .bind(randomId('task'), projectId, name.trim())
+    .bind(randomId('task'), projectId, name.trim(), ...estimateColumns(estimatedHours))
     .run();
   return true;
 }
 
 adminRoutes.post('/admin/import-catalog', async (c) => {
   const contentType = c.req.header('Content-Type') || '';
-  let rows: Array<{ client: string; project: string; task: string }> = [];
+  let rows: Array<{ client: string; project: string; task: string; estimatedHours?: number | null }> = [];
 
   if (contentType.includes('text/csv') || contentType.includes('text/plain')) {
     const text = await c.req.text();
     rows = parseCatalogCsv(text);
   } else {
     const body = await c.req.json<{
-      rows?: Array<{ Client?: string; Project?: string; Task?: string; client?: string; project?: string; task?: string }>;
+      rows?: Array<{ Client?: string; Project?: string; Task?: string; client?: string; project?: string; task?: string; estimatedHours?: number | null }>;
     }>();
     rows = (body.rows || []).map((r) => ({
       client: (r.Client || r.client || 'General').trim(),
       project: (r.Project || r.project || '').trim(),
       task: (r.Task || r.task || '').trim(),
+      estimatedHours: importedEstimate(r.estimatedHours),
     }));
   }
 
@@ -146,7 +159,7 @@ adminRoutes.post('/admin/import-catalog', async (c) => {
     );
     if (!beforeProj) projectsUpserted++;
     if (row.task) {
-      const added = await upsertTask(c.env.DB, projectId, row.task);
+      const added = await upsertTask(c.env.DB, projectId, row.task, row.estimatedHours);
       if (added) tasksAdded++;
     }
   }
@@ -241,8 +254,8 @@ adminRoutes.post('/admin/tasks', async (c) => {
   }>();
   const id = randomId('task');
   await c.env.DB.prepare(
-    `INSERT INTO tasks (id, project_id, name, status, assignee_id, estimated_hours, active, created_by)
-     VALUES (?, ?, ?, ?, ?, ?, 1, ?)`
+    `INSERT INTO tasks (id, project_id, name, status, assignee_id, estimated_hours, unestimated, active, created_by)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)`
   )
     .bind(
       id,
@@ -250,7 +263,7 @@ adminRoutes.post('/admin/tasks', async (c) => {
       body.name,
       body.status || 'To do',
       body.assigneeId || null,
-      body.estimatedHours ?? 8,
+      ...estimateColumns(body.estimatedHours),
       c.get('userId')
     )
     .run();
@@ -270,7 +283,8 @@ adminRoutes.patch('/admin/tasks/:id', async (c) => {
       name = COALESCE(?, name),
       status = COALESCE(?, status),
       assignee_id = COALESCE(?, assignee_id),
-      estimated_hours = COALESCE(?, estimated_hours)
+      estimated_hours = COALESCE(?, estimated_hours),
+      unestimated = CASE WHEN ? THEN 0 ELSE unestimated END
      WHERE id = ?`
   )
     .bind(
@@ -278,6 +292,7 @@ adminRoutes.patch('/admin/tasks/:id', async (c) => {
       body.status ?? null,
       body.assigneeId ?? null,
       body.estimatedHours ?? null,
+      body.estimatedHours != null ? 1 : 0,
       id
     )
     .run();

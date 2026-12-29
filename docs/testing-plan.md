@@ -1,7 +1,7 @@
 # Plan de pruebas de TimeTrack
 
-Estado: propuesto, pendiente de implementar. Revisado sobre el commit `1e46cdb` (2026-12-29).
-Este documento solo describe las pruebas por escribir; no agrega pruebas ni cambia el código. Complementa [SPEC-002](./specs/002-quality-tooling.md) y [SPEC-003](./specs/003-cloudflare-workers-d1.md). Al final del proyecto se realiza la [auditoría de seguridad](./security-audit-checklist.md).
+Estado: implementación parcial. Actualizado el 2026-12-29 con las pruebas del bloque 1 de mejoras de UX.
+Las pruebas existentes y las nuevas están indicadas abajo; el resto sigue propuesto. Complementa [SPEC-002](./specs/002-quality-tooling.md) y [SPEC-003](./specs/003-cloudflare-workers-d1.md). Al final del proyecto se realiza la [auditoría de seguridad](./security-audit-checklist.md).
 
 ## 1. Estado actual
 
@@ -20,6 +20,13 @@ npm run test:smoke           # tsx scripts/smoke-test.ts
 npx wrangler dev --local --ip 127.0.0.1 --port 8799 --var ENVIRONMENT:development
 node scripts/mcp.test.mjs
 node scripts/task-order.test.mjs  # orden de tarjetas; solo Worker y D1 locales
+npm run test:ux-block1       # D1 en memoria y Google Calendar simulado
+
+# Base aislada para las pruebas HTTP
+npx wrangler d1 migrations apply timetrack-tif-db --local --env="" --persist-to /tmp/timetrack-test
+npx wrangler dev --local --env="" --ip 127.0.0.1 --port 8799 --persist-to /tmp/timetrack-test --var ENVIRONMENT:development
+TIMETRACK_TEST_PERSIST=/tmp/timetrack-test node scripts/mcp.test.mjs
+TIMETRACK_TEST_PERSIST=/tmp/timetrack-test node scripts/task-order.test.mjs
 ```
 
 | Prueba | Qué cubre hoy |
@@ -42,6 +49,10 @@ El lint actual solo comprueba tipos; todavía no hay ESLint, Vitest, Playwright 
 - Ninguna prueba simula Google OAuth, Calendar ni Sheets.
 
 Corregir estas limitaciones antes o junto con las primeras pruebas nuevas. Usar aserciones (`node:assert` o Vitest), una base aislada por ejecución y archivos de limpieza limitados a los datos propios.
+
+### Pruebas del bloque 1 de UX
+
+`npm run test:ux-block1` ejecuta `scripts/ux-block1.test.ts`. Crea una D1 en memoria, aplica las migraciones y simula Google Calendar; no necesita un servidor ni llama a servicios externos.
 
 ## 2. Prioridades
 
@@ -217,6 +228,31 @@ Escribir estas pruebas con el comportamiento deseado. Hasta corregirlas, marcarl
 | R4 | Las tareas nuevas quedan con 8 horas estimadas cuando no se indica estimación. | `migrations/0001_init.sql:60`, `worker/routes/calendar.ts:340`, `worker/routes/admin.ts:104`, `worker/routes/admin.ts:253`, `worker/mcp.ts:329` | Crear sin estimación por web, Admin, importación y MCP: la tarea queda sin estimación. Crear con una estimación explícita la conserva. La migración debe conservar las estimaciones existentes que el usuario sí definió. |
 
 Cuando se implemente el modo de prueba (dry-run) de `log_time`, comprobar que devuelve la entrada prevista o el mismo error, sin escribir tareas, entradas ni reglas.
+
+Estado al 2026-12-29: R1–R4 están corregidas y cubiertas por `scripts/ux-block1.test.ts`.
+
+### M4. Bloque 1 de UX y estado del calendario (P1)
+
+Archivo principal: `scripts/ux-block1.test.ts`.
+
+| Cambio | Comprobaciones |
+| --- | --- |
+| Tarea opcional | El esquema de `timetrack_log_time` solo exige proyecto y fecha. MCP, `POST /api/entries` y `POST /api/calendar/confirm` usan una sola tarea `General` por proyecto, sin responsable y sin estimado, incluso con llamadas concurrentes. Reutilizan una `General` existente sin modificarla. Editar una entrada y quitar la tarea también usa `General`. |
+| Sin estimado predeterminado | Web, Calendar, Admin, importación JSON/CSV y MCP dejan la estimación en NULL. Se conservan los estimados explícitos, incluido 0, y los de tareas existentes. La migración `0005` conserva tareas y entradas anteriores. |
+| Atomicidad | Tarea nueva, archivada, existente sin asignar y `General`: período cerrado, cruce de horario, fecha u hora inválida y falta de permiso no dejan tareas ni reglas. Un fallo de escritura en D1 revierte todo el lote en web, Calendar y MCP. |
+| Rango de Calendar | `days_back` y `days_ahead` en 0 devuelven solo hoy; valores omitidos o no numéricos usan 7; negativos quedan en 0 y el máximo es 31. |
+| Confianza | Web y MCP devuelven los mismos `matchSource` y `confidence`: historial exacto y coincidencia exacta = `high`; prefijo del historial = `medium`; sugerencia = `medium` o `low`; sin coincidencia = sin confianza. También en `scripts/calendar-parser.test.ts`. |
+| `dry_run` | Devuelve proyecto, tarea existente o por crear, inicio, fin, duración y estado de cierre. No escribe tareas, entradas, reglas ni `last_used_at`. Un valor que no es booleano se rechaza. |
+| Eventos descartados | `POST /api/calendar/discarded` y `DELETE /api/calendar/discarded` requieren sesión y afectan solo al usuario actual. Descartar es idempotente; restaurar uno o todos persiste. Los descartes locales anteriores se migran una vez al iniciar sesión. |
+| Última sincronización | `GET /api/calendar/suggestions` guarda la hora solo si la sincronización web termina bien. `GET /api/bootstrap` y `GET /api/calendar/state` la recuperan en otra sesión sin volver a sincronizar. Se prueban las etiquetas relativas y el aviso después de 24 horas. |
+
+Pruebas manuales de interfaz:
+
+- En Google Calendar, descartar todos los eventos: aparece, por ejemplo, **2 eventos: 2 descartados, 0 ya registrados**. **Mostrar descartados (N)** muestra cada evento con **Restaurar**, y **Restaurar todos** los recupera.
+- La cabecera y el aviso de Mi Semana muestran **Última sincronización: hace 2 h**. Si pasaron más de 24 horas o nunca se sincronizó, muestran un aviso con **Sincronizar ahora**.
+- Una tarea sin estimación muestra **Sin estimado** y conserva **Reg: Xh**.
+
+`scripts/mcp.test.mjs` también comprueba la tarea `General`, la ausencia de estimado, `dry_run` y el fallo por cruce de horario; acepta `TIMETRACK_TEST_URL` y `TIMETRACK_TEST_PERSIST`.
 
 ## 7. Pruebas E2E (por ejemplo, Playwright)
 

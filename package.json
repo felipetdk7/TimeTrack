@@ -13,7 +13,8 @@
     "lint": "tsc --noEmit && tsc --noEmit -p tsconfig.worker.json",
     "test:calendar": "tsx scripts/calendar-parser.test.ts",
     "test:task-order": "node scripts/task-order.test.mjs",
-    "test:smoke": "tsx scripts/smoke-test.ts"
+    "test:smoke": "tsx scripts/smoke-test.ts",
+    "test:ux-block1": "tsx scripts/ux-block1.test.ts"
   },
   "dependencies": {
     "@dnd-kit/core": "^6.3.1",

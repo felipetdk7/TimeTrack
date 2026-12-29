@@ -22,7 +22,7 @@ export interface Task {
   projectId: string;
   name: string;
   description: string;
-  estimatedHours: number;
+  estimatedHours: number | null;
   assignedTo: string;
   status: 'To do' | 'In progress' | 'Done';
   dueDate?: string;
@@ -52,6 +52,7 @@ export interface CalendarEvent {
   matchedProjectId?: string;
   matchedTaskId?: string;
   matchSource?: 'history' | 'exact' | 'suggested';
+  confidence?: 'high' | 'medium' | 'low' | null;
   status: 'pending' | 'confirmed' | 'discarded';
 }
 
@@ -115,17 +116,39 @@ export const getBogotaWeekDates = (): string[] => {
 
 export const DEMO_MODE_KEY = 'tt_demo_mode';
 
-const getDiscardedIds = (): string[] => {
-  try {
-    return JSON.parse(localStorage.getItem('tt_discarded_calendar_ids') || '[]');
-  } catch {
-    return [];
-  }
-};
+const LEGACY_DISCARDED_KEY = 'tt_discarded_calendar_ids';
 
-const saveDiscardedIds = (ids: string[]) => {
-  localStorage.setItem('tt_discarded_calendar_ids', JSON.stringify(ids));
-};
+async function migrateLegacyDiscards(): Promise<void> {
+  try {
+    const raw = localStorage.getItem(LEGACY_DISCARDED_KEY);
+    if (raw === null) return;
+    let parsed: unknown = [];
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      parsed = [];
+    }
+    const ids = Array.isArray(parsed)
+      ? [...new Set(parsed.filter((id): id is string => typeof id === 'string' && id.trim().length > 0 && id.length <= 1024))]
+      : [];
+    for (let i = 0; i < ids.length; i += 1000) {
+      await api.discardCalendarEvents(ids.slice(i, i + 1000));
+    }
+    localStorage.removeItem(LEGACY_DISCARDED_KEY);
+  } catch {
+    // Keep the legacy value for a later retry; the server remains the source of truth.
+  }
+}
+
+function calendarStatus(
+  evt: CalendarEvent,
+  logged: Set<string>,
+  discarded: Set<string>
+): CalendarEvent['status'] {
+  if (logged.has(evt.id)) return 'confirmed';
+  if (discarded.has(evt.id)) return 'discarded';
+  return 'pending';
+}
 
 export const useTimeTrackStore = () => {
   const [users, setUsers] = useState<User[]>([]);
@@ -133,7 +156,11 @@ export const useTimeTrackStore = () => {
   const [tasks, setTasks] = useState<Task[]>([]);
   const [entries, setEntries] = useState<TimeEntry[]>([]);
   const [calendarEvents, setCalendarEvents] = useState<CalendarEvent[]>([]);
-  const [discardedCalIds, setDiscardedCalIds] = useState<string[]>(getDiscardedIds());
+  const [discardedCalIds, setDiscardedCalIds] = useState<string[]>([]);
+  const [calendarRegisteredCount, setCalendarRegisteredCount] = useState(0);
+  const calendarOwner = useRef<string | null>(null);
+  const calendarGeneration = useRef(0);
+  const calendarInit = useRef<Promise<void> | null>(null);
   const [settings, setSettings] = useState<SystemSettings>({
     lockDays: 5,
     companyDomain: '',
@@ -223,13 +250,46 @@ export const useTimeTrackStore = () => {
     });
   }, [applyBootstrap, publishTaskOrder, resetTaskOrder]);
 
+  const resetCalendarState = useCallback(() => {
+    calendarGeneration.current++;
+    calendarOwner.current = null;
+    calendarInit.current = null;
+    setCalendarEvents([]);
+    setDiscardedCalIds([]);
+    setCalendarRegisteredCount(0);
+    setLastCalendarSync(null);
+  }, []);
+
   const setSessionUser = useCallback(
     async (user: User | null) => {
-      setActiveUser(user);
-      if (!user) resetTaskOrder();
+      if (!user) {
+        setActiveUser(user);
+        resetTaskOrder();
+      }
       if (user) {
+        if (calendarOwner.current !== user.id) {
+          resetCalendarState();
+          calendarOwner.current = user.id;
+          const generation = calendarGeneration.current;
+          calendarInit.current = (async () => {
+            await migrateLegacyDiscards();
+            try {
+              const state = await api.calendarState();
+              if (generation !== calendarGeneration.current) return;
+              setCalendarEvents(state.events);
+              setDiscardedCalIds(state.discardedIds || []);
+              setCalendarRegisteredCount(state.registeredCount || 0);
+              setLastCalendarSync(state.syncedAt);
+            } catch {
+              // The user can still sync Calendar manually.
+            }
+          })();
+        }
+        await calendarInit.current;
+        setActiveUser(user);
         await refreshFromServer();
       } else {
+        resetCalendarState();
         setUsers([]);
         setProjects([]);
         setTasks([]);
@@ -237,15 +297,16 @@ export const useTimeTrackStore = () => {
         setTimer({ taskId: null, startTime: null });
       }
     },
-    [refreshFromServer, resetTaskOrder]
+    [refreshFromServer, resetTaskOrder, resetCalendarState]
   );
 
   const clearAuthenticatedUser = useCallback(() => {
+    resetCalendarState();
     setActiveUser(null);
     resetTaskOrder();
     setTimer({ taskId: null, startTime: null });
     localStorage.removeItem(DEMO_MODE_KEY);
-  }, [resetTaskOrder]);
+  }, [resetTaskOrder, resetCalendarState]);
 
   const enterDemoMode = useCallback(async () => {
     const res = await api.devLogin('digital@theideasfactory.com.co');
@@ -318,6 +379,9 @@ export const useTimeTrackStore = () => {
       const res = await api.createEntry(entryData);
       if (res.entry) {
         setEntries((prev) => [res.entry, ...prev]);
+        if (!entryData.taskId || !tasks.some((t) => t.id === res.entry.taskId)) {
+          await refreshFromServer().catch(() => undefined);
+        }
         if (entryData.calendarEventId) {
           setCalendarEvents((prev) =>
             prev.map((c) =>
@@ -347,6 +411,9 @@ export const useTimeTrackStore = () => {
         setEntries((prev) =>
           prev.map((e) => (e.id === id ? res.entry : e))
         );
+        if (updatedData.taskId === '') {
+          await refreshFromServer().catch(() => undefined);
+        }
       }
       return { success: true };
     } catch (e) {
@@ -379,7 +446,9 @@ export const useTimeTrackStore = () => {
     authExpired?: boolean;
     error?: string;
   }> => {
+    const generation = calendarGeneration.current;
     try {
+      await calendarInit.current;
       const res = await api.calendarSuggestions();
       if (!Array.isArray(res.events)) {
         return {
@@ -387,20 +456,25 @@ export const useTimeTrackStore = () => {
           error: 'Respuesta inesperada del servidor al sincronizar calendario.',
         };
       }
-      const discarded = new Set(discardedCalIds);
+      if (generation !== calendarGeneration.current) {
+        return { success: false, error: 'La sesión cambió.' };
+      }
+      const discarded = new Set(
+        res.discardedIds ||
+          res.events.filter((evt) => evt.status === 'discarded').map((evt) => evt.id)
+      );
       const logged = new Set(
         entries.map((e) => e.calendarEventId).filter(Boolean) as string[]
       );
-      const events = res.events.map((evt) => {
-        let status = evt.status;
-        if (logged.has(evt.id)) status = 'confirmed';
-        else if (discarded.has(evt.id)) status = 'discarded';
-        else status = 'pending';
-        return { ...evt, status };
-      });
+      const events = res.events.map((evt) => ({
+        ...evt,
+        status: calendarStatus(evt, logged, discarded),
+      }));
+      setDiscardedCalIds([...discarded]);
+      setCalendarRegisteredCount(res.registeredCount || 0);
       setCalendarEvents(events);
       setLastCalendarSync(res.syncedAt);
-      return { success: true, count: events.length, events };
+      return { success: true, count: events.length + (res.registeredCount || 0), events };
     } catch (e) {
       const msg = e instanceof ApiError ? e.message : 'Error de sincronización';
       if (
@@ -411,7 +485,7 @@ export const useTimeTrackStore = () => {
       }
       return { success: false, error: msg };
     }
-  }, [discardedCalIds, entries]);
+  }, [entries]);
 
   const confirmCalendarSuggestion = async (
     eventId: string,
@@ -424,11 +498,17 @@ export const useTimeTrackStore = () => {
       return { success: false, error: 'Evento no encontrado.' };
     }
     const pId = projectId || evt.matchedProjectId;
-    const tId = taskId || evt.matchedTaskId;
-    if (!pId || !tId) {
+    // An explicitly empty selection means General; do not fall back to the suggested task.
+    const tId =
+      taskId !== undefined
+        ? taskId
+        : pId === evt.matchedProjectId
+          ? evt.matchedTaskId || ''
+          : '';
+    if (!pId) {
       return {
         success: false,
-        error: 'Selecciona proyecto y tarea antes de confirmar.',
+        error: 'Selecciona proyecto antes de confirmar.',
       };
     }
     try {
@@ -449,6 +529,9 @@ export const useTimeTrackStore = () => {
             c.id === eventId ? { ...c, status: 'confirmed' as const } : c
           )
         );
+        if (!tId || !tasks.some((t) => t.id === res.entry.taskId)) {
+          await refreshFromServer().catch(() => undefined);
+        }
       }
       return { success: true };
     } catch (e) {
@@ -459,16 +542,40 @@ export const useTimeTrackStore = () => {
     }
   };
 
-  const discardCalendarSuggestion = (eventId: string) => {
-    const nextDiscarded = Array.from(new Set([...discardedCalIds, eventId]));
-    setDiscardedCalIds(nextDiscarded);
-    saveDiscardedIds(nextDiscarded);
-    setCalendarEvents((prev) =>
-      prev.map((e) =>
-        e.id === eventId ? { ...e, status: 'discarded' as const } : e
-      )
-    );
+  const changeDiscardedCalendarEvents = async (
+    action: 'discard' | 'restore' | 'restoreAll',
+    eventId?: string
+  ): Promise<{ success: boolean; error?: string }> => {
+    const generation = calendarGeneration.current;
+    try {
+      const res =
+        action === 'discard'
+          ? await api.discardCalendarEvents([eventId!])
+          : await api.restoreCalendarEvents(action === 'restoreAll' ? undefined : eventId!);
+      if (generation !== calendarGeneration.current) return { success: false };
+      const discarded = new Set(res.discardedIds);
+      setDiscardedCalIds(res.discardedIds);
+      setCalendarEvents((prev) =>
+        prev.map((e) =>
+          e.status === 'confirmed'
+            ? e
+            : { ...e, status: discarded.has(e.id) ? ('discarded' as const) : ('pending' as const) }
+        )
+      );
+      return { success: true };
+    } catch (e) {
+      return {
+        success: false,
+        error: e instanceof ApiError ? e.message : 'No se pudo actualizar el evento.',
+      };
+    }
   };
+
+  const discardCalendarSuggestion = (eventId: string) =>
+    changeDiscardedCalendarEvents('discard', eventId);
+  const restoreCalendarSuggestion = (eventId: string) =>
+    changeDiscardedCalendarEvents('restore', eventId);
+  const restoreAllCalendarSuggestions = () => changeDiscardedCalendarEvents('restoreAll');
 
   const addTask = async (taskData: Omit<Task, 'id'>) => {
     await api.addTask({
@@ -692,11 +799,11 @@ export const useTimeTrackStore = () => {
       projectName: string;
       name: string;
       description: string;
-      estimatedHours: number;
+      estimatedHours: number | null;
       assigneeEmail?: string;
     }> = []
   ) => {
-    const rows: Array<{ Client: string; Project: string; Task: string }> = [];
+    const rows: Array<{ Client: string; Project: string; Task: string; estimatedHours?: number | null }> = [];
     const projectKeys = new Set<string>();
     for (const p of incomingProjects) {
       const key = `${p.client}::${p.name}`;
@@ -713,6 +820,7 @@ export const useTimeTrackStore = () => {
         Client: proj?.client || 'General',
         Project: t.projectName,
         Task: t.name,
+        estimatedHours: t.estimatedHours ?? null,
       });
     }
     const res = await api.importCatalog(rows);
@@ -735,7 +843,7 @@ export const useTimeTrackStore = () => {
       eventId: string;
       projectId: string;
       taskName: string;
-      estimatedHours: number;
+      estimatedHours: number | null;
       dueDate?: string;
       description?: string;
       calendarTitle?: string;
@@ -777,6 +885,8 @@ export const useTimeTrackStore = () => {
     taskOrder,
     entries,
     calendarEvents,
+    discardedCalIds,
+    calendarRegisteredCount,
     settings,
     activeUser,
     timer,
@@ -798,6 +908,8 @@ export const useTimeTrackStore = () => {
     deleteTimeEntry,
     confirmCalendarSuggestion,
     discardCalendarSuggestion,
+    restoreCalendarSuggestion,
+    restoreAllCalendarSuggestions,
     addTask,
     updateTask,
     changeTaskStatus,

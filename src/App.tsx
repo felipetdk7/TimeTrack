@@ -27,6 +27,8 @@ import {
   Upload,
 } from 'lucide-react';
 import { AgentsPanel } from './AgentsPanel';
+import { CalendarSyncStatus } from './CalendarSyncStatus';
+import { calendarEmptySummary, describeCalendarSync } from './data/calendarSync';
 import { KanbanBoard, sortTasksByPosition } from './Kanban';
 import {
   useTimeTrackStore,
@@ -226,6 +228,8 @@ export default function App() {
     tasks,
     entries,
     calendarEvents,
+    discardedCalIds,
+    calendarRegisteredCount,
     settings,
     activeUser,
     timer,
@@ -245,6 +249,8 @@ export default function App() {
     deleteTimeEntry,
     confirmCalendarSuggestion,
     discardCalendarSuggestion,
+    restoreCalendarSuggestion,
+    restoreAllCalendarSuggestions,
     addTask,
     updateTask,
     changeTaskStatus,
@@ -315,7 +321,7 @@ export default function App() {
   // Task Form Fields
   const [taskName, setTaskName] = useState('');
   const [taskDesc, setTaskDesc] = useState('');
-  const [taskEst, setTaskEst] = useState(10);
+  const [taskEst, setTaskEst] = useState<number | null>(null);
   const [taskAssigned, setTaskAssigned] = useState('');
   const [taskProj, setTaskProj] = useState('');
   const [taskStatus, setTaskStatus] = useState<'To do' | 'In progress' | 'Done'>(
@@ -344,6 +350,7 @@ export default function App() {
 
   // Sync state
   const [isSyncing, setIsSyncing] = useState(false);
+  const [showDiscardedCalendar, setShowDiscardedCalendar] = useState(false);
   const [calendarNotice, setCalendarNotice] = useState<{
     type: 'error' | 'success' | 'info';
     text: string;
@@ -369,7 +376,7 @@ export default function App() {
       projectName: string;
       name: string;
       description: string;
-      estimatedHours: number;
+      estimatedHours: number | null;
       assigneeEmail?: string;
     }>
   >([]);
@@ -384,7 +391,7 @@ export default function App() {
       selected: boolean;
       taskName: string;
       projectId: string;
-      estimatedHours: number;
+      estimatedHours: number | null;
       date: string;
       startTime: string;
       endTime: string;
@@ -498,18 +505,16 @@ export default function App() {
     setFormDate(todayStr);
   }, []);
 
-  // Keep formTask aligned with formProject (allow picking any task in the project)
+  // Keep formTask aligned with formProject. An empty task means General.
   useEffect(() => {
     if (!formProject) {
       setFormTask('');
       return;
     }
-    const matchedTasks = tasks.filter((t) => t.projectId === formProject);
-    if (matchedTasks.length > 0) {
-      if (!matchedTasks.some((t) => t.id === formTask)) {
-        setFormTask(matchedTasks[0].id);
-      }
-    } else {
+    if (
+      formTask &&
+      !tasks.some((t) => t.projectId === formProject && t.id === formTask)
+    ) {
       setFormTask('');
     }
   }, [formProject, tasks, formTask]);
@@ -691,7 +696,7 @@ export default function App() {
     setFormError('');
     setFormSuccess('');
 
-    if (!formProject || !formTask || !formDate || !formStart || !formEnd) {
+    if (!formProject || !formDate || !formStart || !formEnd) {
       setFormError('Por favor completa todos los campos requeridos.');
       return;
     }
@@ -849,7 +854,7 @@ export default function App() {
 
     setTaskName('');
     setTaskDesc('');
-    setTaskEst(10);
+    setTaskEst(null);
     setTaskAssigned('');
     setTaskProj('');
     setTaskStatus('To do');
@@ -993,7 +998,7 @@ export default function App() {
       projectName: string;
       name: string;
       description: string;
-      estimatedHours: number;
+      estimatedHours: number | null;
       assigneeEmail?: string;
     }> = [];
 
@@ -1030,13 +1035,13 @@ export default function App() {
           const rawHours =
             idxHours >= 0
               ? parseFloat(String(row[idxHours] || '').replace(',', '.'))
-              : 8;
+              : NaN;
           parsedTasks.push({
             projectName: projName,
             name: taskTitle,
             description:
               idxDesc >= 0 ? String(row[idxDesc] || '').trim() : '',
-            estimatedHours: !isNaN(rawHours) && rawHours > 0 ? rawHours : 8,
+            estimatedHours: Number.isFinite(rawHours) && rawHours >= 0 ? rawHours : null,
             assigneeEmail:
               idxEmail >= 0 ? String(row[idxEmail] || '').trim() : undefined,
           });
@@ -1143,14 +1148,8 @@ export default function App() {
     }
     const bracketMatch = evt.title.match(/^\[([^\]]+)\]\s*(.+)$/);
     const taskName = (bracketMatch ? bracketMatch[2] : evt.title).trim();
-    const toMins = (t: string) => {
-      const [h, m] = t.split(':').map(Number);
-      return h * 60 + m;
-    };
-    const mins = Math.max(15, toMins(evt.endTime) - toMins(evt.startTime));
-    const estimatedHours = Math.max(0.5, Number((mins / 60).toFixed(1)));
     const res = await extractTasksFromCalendarEvents([
-      { eventId: evt.id, projectId, taskName, estimatedHours, dueDate: evt.date, calendarTitle: evt.title },
+      { eventId: evt.id, projectId, taskName, estimatedHours: null, dueDate: evt.date, calendarTitle: evt.title },
     ]);
     if (res.created > 0) {
       showToast('success', 'Tarea creada y asignada a ti.');
@@ -1198,11 +1197,6 @@ export default function App() {
 
     setActiveTab('calendar');
 
-    const toMins = (t: string) => {
-      const [h, m] = t.split(':').map(Number);
-      return h * 60 + m;
-    };
-
     const drafts = eventsSource
       .filter((e) => e.status !== 'discarded')
       .map((evt) => {
@@ -1210,11 +1204,6 @@ export default function App() {
         const cleanTaskName = bracketMatch
           ? bracketMatch[2].trim()
           : evt.title.trim();
-        const mins = Math.max(
-          15,
-          toMins(evt.endTime) - toMins(evt.startTime)
-        );
-        const estHrs = Math.max(0.5, Number((mins / 60).toFixed(1)));
         const alreadyMatched = Boolean(evt.matchedTaskId);
 
         return {
@@ -1224,7 +1213,7 @@ export default function App() {
             : !alreadyMatched,
           taskName: cleanTaskName,
           projectId: evt.matchedProjectId || '',
-          estimatedHours: estHrs,
+          estimatedHours: null,
           date: evt.date,
           startTime: evt.startTime,
           endTime: evt.endTime,
@@ -1578,7 +1567,7 @@ export default function App() {
       )}
 
       {/* HEADER */}
-      <header className="sticky top-0 z-40 bg-slate-900 text-white px-4 py-3 shadow-md flex flex-wrap md:flex-nowrap items-center justify-between border-b border-slate-800 gap-2">
+      <header className="sticky top-0 z-40 bg-slate-900 text-white px-4 py-3 shadow-md flex flex-wrap items-center justify-between border-b border-slate-800 gap-2">
         <div className="flex items-center space-x-3 shrink-0">
           <span className="text-xl font-extrabold tracking-tight text-white flex items-center gap-1.5">
             <span className="bg-emerald-600 p-1.5 rounded-lg text-white">
@@ -1591,6 +1580,7 @@ export default function App() {
           </span>
         </div>
 
+        <div className="flex flex-wrap items-center justify-center gap-2">
         {/* Active Timer Indicator */}
         <div className="flex items-center space-x-2 my-1 md:my-0 flex-1 md:flex-none justify-center px-2 max-w-lg w-full md:w-auto">
           {timer.taskId ? (
@@ -1624,6 +1614,14 @@ export default function App() {
               <span>Sin temporizador activo</span>
             </div>
           )}
+        </div>
+
+          <CalendarSyncStatus
+            variant="header"
+            lastSync={lastCalendarSync}
+            isSyncing={isSyncing}
+            onSync={() => void handleSyncNow()}
+          />
         </div>
 
         {/* Authenticated User Info & Actions */}
@@ -1940,6 +1938,16 @@ export default function App() {
               </div>
 
               {/* Calendar Connection / Suggestions Banner */}
+              {!isCalendarConnected && (
+                <div className="bg-white border border-slate-200 rounded-xl p-4">
+                  <CalendarSyncStatus
+                    variant="banner"
+                    lastSync={lastCalendarSync}
+                    isSyncing={isSyncing}
+                    onSync={() => void handleSyncNow()}
+                  />
+                </div>
+              )}
               {isCalendarConnected && (
                 <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
                   <div className="flex items-start gap-3">
@@ -1955,8 +1963,15 @@ export default function App() {
                       <p className="text-xs text-slate-500 mt-0.5">
                         Autoriza tu sesión actual para leer los eventos de tu calendario y generar sugerencias de tiempo.
                       </p>
+                      <CalendarSyncStatus
+                        variant="banner"
+                        lastSync={lastCalendarSync}
+                        isSyncing={isSyncing}
+                        onSync={() => void handleSyncNow()}
+                      />
                     </div>
                   </div>
+                  {(!describeCalendarSync(lastCalendarSync).stale || calendarNotice?.needsGoogleAuth) && (
                   <button
                     onClick={() => {
                       if (calendarNotice?.needsGoogleAuth) {
@@ -1978,6 +1993,7 @@ export default function App() {
                       ? 'Sincronizar ahora'
                       : 'Conectar y sincronizar'}
                   </button>
+                  )}
                 </div>
               )}
 
@@ -2054,7 +2070,7 @@ export default function App() {
                                   {proj?.client || 'Cliente'}
                                 </span>
                                 <span className="font-mono tabular-nums">
-                                  Est: {task.estimatedHours}h
+                                  {task.estimatedHours == null ? 'Sin estimado' : 'Est: ' + task.estimatedHours + 'h'}
                                 </span>
                               </div>
                               <h4 className="text-sm font-semibold text-slate-900">
@@ -2414,7 +2430,7 @@ export default function App() {
                         setEditingTask(null);
                         setTaskName('');
                         setTaskDesc('');
-                        setTaskEst(10);
+                        setTaskEst(null);
                         setTaskAssigned(users[0]?.id || activeUser.id);
                         setTaskProj(projects[0]?.id || '');
                         setTaskStatus('To do');
@@ -2459,7 +2475,7 @@ export default function App() {
                                 {proj?.name || 'Proyecto'}
                               </span>
                               <span className="font-mono tabular-nums whitespace-nowrap">
-                                Est: {task.estimatedHours}h · Reg:{' '}
+                                {task.estimatedHours == null ? 'Sin estimado' : 'Est: ' + task.estimatedHours + 'h'} · Reg:{' '}
                                 {taskLoggedHours.toFixed(1)}h
                               </span>
                             </div>
@@ -2872,22 +2888,78 @@ export default function App() {
 
                   {/* Events List */}
                   <div className="lg:col-span-2 space-y-3">
-                    <h3 className="text-base font-bold text-slate-900">
-                      Eventos del calendario (±7 días · América/Bogotá)
-                    </h3>
-
-                    {calendarEvents.filter((e) => e.status !== 'discarded').length === 0 ? (
-                      <div className="bg-white border border-dashed border-slate-300 rounded-xl p-8 text-center space-y-2">
-                        <p className="text-sm font-medium text-slate-700">
-                          No hay eventos sincronizados todavía.
-                        </p>
-                        <p className="text-xs text-slate-500">
-                          Haz clic en &quot;Sincronizar ahora&quot; para traer tus eventos reales de Google Calendar.
-                        </p>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <h3 className="text-base font-bold text-slate-900">
+                        Eventos del calendario (±7 días · América/Bogotá)
+                      </h3>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          aria-pressed={showDiscardedCalendar}
+                          onClick={() => setShowDiscardedCalendar((v) => !v)}
+                          className="border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 rounded-lg px-3 py-1.5 text-xs font-medium cursor-pointer"
+                        >
+                          {showDiscardedCalendar ? 'Ocultar descartados' : 'Mostrar descartados'} (
+                          {calendarEvents.filter((e) => e.status === 'discarded').length})
+                        </button>
+                        {showDiscardedCalendar && discardedCalIds.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const res = await restoreAllCalendarSuggestions();
+                              if (res.success) {
+                                setShowDiscardedCalendar(false);
+                                showToast('success', 'Eventos descartados restaurados.');
+                              } else if (res.error) {
+                                showToast('error', res.error);
+                              }
+                            }}
+                            className="border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 rounded-lg px-3 py-1.5 text-xs font-medium cursor-pointer"
+                          >
+                            Restaurar todos
+                          </button>
+                        )}
                       </div>
-                    ) : (
+                    </div>
+
+                    {(() => {
+                      const summary = calendarEmptySummary(calendarEvents, calendarRegisteredCount);
+                      if (summary.pending > 0) return null;
+                      if (summary.total > 0) {
+                        return (
+                          <div className="bg-white border border-dashed border-slate-300 rounded-xl p-8 text-center space-y-2">
+                            <p className="text-sm font-medium text-slate-700">
+                              {summary.total} {summary.total === 1 ? 'evento' : 'eventos'}: {summary.discarded}{' '}
+                              {summary.discarded === 1 ? 'descartado' : 'descartados'}, {summary.registered} ya{' '}
+                              {summary.registered === 1 ? 'registrado' : 'registrados'}
+                            </p>
+                            {summary.discarded > 0 && !showDiscardedCalendar && (
+                              <p className="text-xs text-slate-500">
+                                Usa Mostrar descartados para restaurar los eventos que quieras registrar.
+                              </p>
+                            )}
+                          </div>
+                        );
+                      }
+                      return (
+                        <div className="bg-white border border-dashed border-slate-300 rounded-xl p-8 text-center space-y-2">
+                          <p className="text-sm font-medium text-slate-700">
+                            {lastCalendarSync
+                              ? 'No se encontraron eventos en la última sincronización.'
+                              : 'No hay eventos sincronizados todavía.'}
+                          </p>
+                          <p className="text-xs text-slate-500">
+                            Haz clic en &quot;Sincronizar ahora&quot; para traer tus eventos reales de Google Calendar.
+                          </p>
+                        </div>
+                      );
+                    })()}
+
+                    {(
                       <div className="space-y-3">
-                        {calendarEvents.filter((e) => e.status !== 'discarded').map((evt) => {
+                        {calendarEvents
+                          .filter((e) => e.status !== 'discarded' || showDiscardedCalendar)
+                          .map((evt) => {
                           const hasMatch = Boolean(
                             evt.matchedProjectId && evt.matchedTaskId
                           );
@@ -2914,7 +2986,7 @@ export default function App() {
                                 evt.status === 'confirmed'
                                   ? 'border-emerald-200 opacity-75'
                                   : evt.status === 'discarded'
-                                  ? 'border-slate-100 opacity-45'
+                                  ? 'border-slate-100 opacity-90'
                                   : hasMatch
                                   ? 'border-amber-300'
                                   : 'border-slate-200'
@@ -2943,6 +3015,16 @@ export default function App() {
                                     : pickedProjectId
                                     ? 'Proyecto elegido'
                                     : 'Sin coincidencia'}
+                                  {isPending && evt.confidence && (
+                                    <span className="ml-1 font-normal text-slate-400">
+                                      · confianza{' '}
+                                      {evt.confidence === 'high'
+                                        ? 'alta'
+                                        : evt.confidence === 'medium'
+                                          ? 'media'
+                                          : 'baja'}
+                                    </span>
+                                  )}
                                 </span>
                                 <span aria-hidden="true">·</span>
                                 <span className="font-mono tabular-nums whitespace-nowrap">
@@ -2991,11 +3073,7 @@ export default function App() {
                                         className="w-full sm:w-56 min-w-0 text-xs border border-slate-200 rounded-lg px-2 py-1.5 bg-white disabled:bg-slate-50 disabled:text-slate-400"
                                       >
                                         <option value="">
-                                          {pickedProjectId
-                                            ? projectTasks.length > 0
-                                              ? 'Tarea…'
-                                              : 'Sin tareas: usa Crear tarea'
-                                            : 'Elige un proyecto primero'}
+                                          {pickedProjectId ? 'General' : 'Elige un proyecto primero'}
                                         </option>
                                         {projectTasks.map((t) => (
                                           <option key={t.id} value={t.id}>
@@ -3007,12 +3085,8 @@ export default function App() {
                                   )}
                                   <div className="flex flex-wrap items-center gap-2 sm:ml-auto">
                                     <button
-                                      disabled={!pickedProjectId || !pickedTaskId}
-                                      title={
-                                        !hasMatch && (!pickedProjectId || !pickedTaskId)
-                                          ? 'Selecciona proyecto y tarea para confirmar'
-                                          : undefined
-                                      }
+                                      disabled={!pickedProjectId}
+                                      title={!pickedProjectId ? 'Selecciona un proyecto para confirmar' : undefined}
                                       onClick={async () => {
                                         const res = await confirmCalendarSuggestion(
                                               evt.id,
@@ -3050,9 +3124,10 @@ export default function App() {
                                       </button>
                                     )}
                                     <button
-                                      onClick={() =>
-                                        discardCalendarSuggestion(evt.id)
-                                      }
+                                      onClick={async () => {
+                                        const res = await discardCalendarSuggestion(evt.id);
+                                        if (!res.success && res.error) showToast('error', res.error);
+                                      }}
                                       className="bg-white hover:bg-slate-50 text-slate-500 border border-slate-200 px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer inline-flex items-center gap-1"
                                     >
                                       <Trash2 className="w-3.5 h-3.5" />
@@ -3061,6 +3136,22 @@ export default function App() {
                                   </div>
                                 </div>
                               )}
+                              {evt.status === 'discarded' && (
+                                <div className="flex justify-end pt-1">
+                                  <button
+                                    type="button"
+                                    onClick={async () => {
+                                      const res = await restoreCalendarSuggestion(evt.id);
+                                      if (res.success) showToast('success', 'Evento restaurado.');
+                                      else if (res.error) showToast('error', res.error);
+                                    }}
+                                    className="bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer"
+                                  >
+                                    Restaurar
+                                  </button>
+                                </div>
+                              )}
+
                               {isPending && !hasMatch && !pickedProjectId && (
                                 <p className="text-[11px] text-slate-400">
                                   Sin proyecto sugerido. Busca y elige el proyecto real del catálogo para confirmar o crear la tarea.
@@ -3288,7 +3379,7 @@ export default function App() {
                           (t) => t.projectId === proj.id
                         );
                         const estHrs = projTasks.reduce(
-                          (sum, t) => sum + t.estimatedHours,
+                          (sum, t) => sum + (t.estimatedHours ?? 0),
                           0
                         );
                         const projEntries = getFilteredEntries().filter(
@@ -3312,7 +3403,7 @@ export default function App() {
                                 {proj.name}
                               </span>
                               <span className="text-slate-500 font-mono tabular-nums">
-                                Est: {estHrs}h · Real: {actHrs.toFixed(1)}h
+                                {!projTasks.some((t) => t.estimatedHours != null) ? 'Sin estimado' : 'Est: ' + estHrs + 'h'} · Real: {actHrs.toFixed(1)}h
                               </span>
                             </div>
                             <div className="w-full bg-slate-100 rounded-full h-2.5 overflow-hidden flex">
@@ -3955,7 +4046,7 @@ export default function App() {
 
               <div>
                 <label className="block text-xs font-bold text-slate-700 mb-1">
-                  Tarea asociada
+                  Tarea asociada (opcional)
                 </label>
                 <select
                   value={formTask}
@@ -3963,7 +4054,7 @@ export default function App() {
                   className="w-full bg-slate-50 border border-slate-200 px-3 py-2 rounded-lg text-xs text-slate-700"
                   disabled={!formProject}
                 >
-                  <option value="">Selecciona una tarea...</option>
+                  <option value="">General</option>
                   {tasks
                     .filter((t) => t.projectId === formProject)
                     .map((t) => (
@@ -4214,15 +4305,19 @@ export default function App() {
               <div className="grid grid-cols-2 gap-4">
                 <div>
                   <label className="block text-xs font-bold text-slate-700 mb-1">
-                    Estimación (Horas)
+                    Estimación (Horas, opcional)
                   </label>
                   <input
                     type="number"
-                    value={taskEst}
-                    onChange={(e) => setTaskEst(parseInt(e.target.value) || 0)}
+                    value={taskEst ?? ''}
+                    onChange={(e) => {
+                      const value = parseFloat(e.target.value);
+                      setTaskEst(e.target.value === '' || !Number.isFinite(value) ? null : value);
+                    }}
+                    placeholder="Sin estimado"
                     className="w-full bg-slate-50 border border-slate-200 px-3 py-2 rounded-lg text-xs text-slate-700"
-                    min="1"
-                    required
+                    min="0"
+                    step="any"
                   />
                 </div>
                 <div>
@@ -4622,10 +4717,12 @@ export default function App() {
                             <input
                               type="number"
                               step="0.5"
-                              min="0.5"
-                              value={draft.estimatedHours}
+                              min="0"
+                              value={draft.estimatedHours ?? ''}
+                              placeholder="Sin estimado"
                               onChange={(e) => {
-                                const val = parseFloat(e.target.value) || 1;
+                                const parsed = parseFloat(e.target.value);
+                                const val = Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
                                 setCalExtractDrafts((prev) =>
                                   prev.map((item, i) =>
                                     i === idx

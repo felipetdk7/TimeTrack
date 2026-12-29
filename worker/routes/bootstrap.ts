@@ -40,7 +40,7 @@ bootstrapRoutes.get('/bootstrap', requireAuth, async (c) => {
   }>();
 
   const tasksResult = await c.env.DB.prepare(
-    `SELECT t.id, t.project_id, t.name, t.status, t.assignee_id, t.estimated_hours,
+    `SELECT t.id, t.project_id, t.name, t.status, t.assignee_id, t.estimated_hours, t.unestimated,
        (? = 1 OR t.assignee_id = ? OR (
          (t.assignee_id IS NULL OR t.assignee_id = '') AND (
            t.created_by = ? OR EXISTS (
@@ -93,7 +93,14 @@ bootstrapRoutes.get('/bootstrap', requireAuth, async (c) => {
     };
   }
 
+  const calendarSync = await c.env.DB.prepare(
+    'SELECT last_synced_at FROM calendar_sync_state WHERE user_id = ?'
+  )
+    .bind(userId)
+    .first<{ last_synced_at: string }>();
+
   return c.json({
+    lastCalendarSync: calendarSync?.last_synced_at ?? null,
     settings: {
       lockDays: settings.lockDays,
       companyDomain: settings.companyDomain,

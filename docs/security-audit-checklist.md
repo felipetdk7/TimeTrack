@@ -53,7 +53,7 @@ Recorrer `worker/app.ts` y cada archivo de `worker/routes/`. Probar cada ruta si
 | Entradas | `GET /api/entries`, `POST /api/entries`, `PATCH /api/entries/:id`, `DELETE /api/entries/:id` | `worker/routes/entries.ts` limita lecturas y escrituras al dueño o Admin. Probar `userId` de otro usuario. |
 | Temporizador | `POST /api/timer/start`, `POST /api/timer/stop` | Solo afecta al usuario de la sesión; validar proyecto y tarea. |
 | Tareas | `POST /api/tasks`, `PATCH /api/tasks/:id`, `DELETE /api/tasks/:id`, `/api/admin/tasks...` | Permisos de estado, asignación y borrado/archivado. |
-| Calendar | `GET /api/calendar/suggestions`, `POST /api/calendar/confirm`, `POST /api/calendar/events` | Solo el calendario del usuario; reglas aprendidas aisladas por usuario. |
+| Calendar | `GET /api/calendar/suggestions`, `GET /api/calendar/state`, `POST /api/calendar/discarded`, `DELETE /api/calendar/discarded`, `POST /api/calendar/confirm`, `POST /api/calendar/events` | Solo el calendario del usuario; reglas aprendidas, descartes y copia de la última sincronización aislados por usuario. |
 | Tokens | `GET /api/tokens`, `POST /api/tokens`, `DELETE /api/tokens/:id` | Cada usuario lista y revoca solo los suyos. |
 | Admin | Todas las `/api/admin/*` de `worker/routes/admin.ts` | El middleware de `worker/routes/admin.ts:10` exige Admin en la ruta montada, incluidas variantes con barra final o codificación. |
 | Reportes y Sheets | `GET /api/reports/summary`, `GET /api/reports/export.csv`, `POST /api/reports/export-sheets`, `POST /api/sheets/preview` | Exportar datos de otro usuario solo como Admin; Sheets usa el token del solicitante. |

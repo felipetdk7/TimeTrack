@@ -1,4 +1,5 @@
 import type { D1Database } from '@cloudflare/workers-types';
+import type { GoogleCalendarEvent } from '../lib/google';
 import { Hono } from 'hono';
 import type { Env, AppVars } from '../env';
 import { requireAuth } from '../middleware/auth';
@@ -6,7 +7,14 @@ import {
   matchEventToCatalog,
   shouldSkipCalendarTitle,
 } from '../lib/calendar-parser';
-import { loadLearnedRules, rememberCalendarMatch } from '../lib/match-memory';
+import { loadLearnedRules, rememberCalendarMatch, rememberEntryMatchStatements } from '../lib/match-memory';
+import {
+  entryWriteError,
+  estimateColumns,
+  resolveEntryTask,
+  validateEntryTime,
+  writeEntryWithTask,
+} from '../lib/entry-tasks';
 import { fetchCalendarEvents, getValidAccessToken } from '../lib/google';
 import { bogotaDateFromIso, bogotaDateString, bogotaTimeFromIso } from '../lib/bogota';
 import { entryTimesToIso, mapEntry } from '../lib/mappers';
@@ -125,23 +133,56 @@ calendarRoutes.get('/calendar/suggestions', requireAuth, async (c) => {
       502
     );
   }
-  const catalog = await loadCatalog(c.env.DB);
-  const learned = await loadLearnedRules(c.env.DB, userId);
 
-  const imported = await c.env.DB.prepare(
-    `SELECT calendar_event_id FROM time_entries WHERE user_id = ? AND calendar_event_id IS NOT NULL`
+  const syncedEvents: GoogleCalendarEvent[] = events.filter((evt) => !shouldSkipCalendarTitle(evt.title));
+  const syncedAt = new Date().toISOString();
+  await c.env.DB.prepare(
+    `INSERT INTO calendar_sync_state (user_id, last_synced_at, events_json)
+     VALUES (?, ?, ?)
+     ON CONFLICT(user_id) DO UPDATE SET
+       last_synced_at = excluded.last_synced_at,
+       events_json = excluded.events_json`
   )
+    .bind(userId, syncedAt, JSON.stringify(syncedEvents))
+    .run();
+
+  return c.json(await buildCalendarResponse(c.env.DB, userId, syncedEvents, syncedAt));
+});
+
+async function discardedEventIds(db: D1Database, userId: string): Promise<string[]> {
+  const rows = await db
+    .prepare('SELECT calendar_event_id FROM calendar_discarded_events WHERE user_id = ? ORDER BY discarded_at, calendar_event_id')
     .bind(userId)
     .all<{ calendar_event_id: string }>();
-  const importedSet = new Set(
-    (imported.results || []).map((r) => r.calendar_event_id)
-  );
+  return (rows.results || []).map((r) => r.calendar_event_id);
+}
+
+async function buildCalendarResponse(
+  db: D1Database,
+  userId: string,
+  events: GoogleCalendarEvent[],
+  syncedAt: string | null
+) {
+  const catalog = await loadCatalog(db);
+  const learned = await loadLearnedRules(db, userId);
+  const imported = await db
+    .prepare(
+      'SELECT calendar_event_id FROM time_entries WHERE user_id = ? AND calendar_event_id IS NOT NULL'
+    )
+    .bind(userId)
+    .all<{ calendar_event_id: string }>();
+  const importedSet = new Set((imported.results || []).map((r) => r.calendar_event_id));
+  const discardedIds = await discardedEventIds(db, userId);
+  const discarded = new Set(discardedIds);
 
   const suggestions = [];
+  let registeredCount = 0;
   for (const evt of events) {
     if (shouldSkipCalendarTitle(evt.title)) continue;
-    if (importedSet.has(evt.id)) continue;
-
+    if (importedSet.has(evt.id)) {
+      registeredCount++;
+      continue;
+    }
     const match = matchEventToCatalog(
       evt.title,
       catalog.projects,
@@ -150,7 +191,6 @@ calendarRoutes.get('/calendar/suggestions', requireAuth, async (c) => {
       catalog.rules,
       learned
     );
-
     suggestions.push({
       id: evt.id,
       title: evt.title,
@@ -160,27 +200,128 @@ calendarRoutes.get('/calendar/suggestions', requireAuth, async (c) => {
       matchedProjectId: match.projectId,
       matchedTaskId: match.taskId,
       matchSource: match.matchSource,
-      status: 'pending' as const,
+      confidence: match.confidence ?? null,
+      status: discarded.has(evt.id) ? ('discarded' as const) : ('pending' as const),
     });
   }
 
-  return c.json({ events: suggestions, syncedAt: new Date().toISOString() });
+  return { events: suggestions, syncedAt, registeredCount, discardedIds };
+}
+
+// Restores the last synced list after a reload without changing the sync time.
+calendarRoutes.get('/calendar/state', requireAuth, async (c) => {
+  const userId = c.get('userId');
+  const state = await c.env.DB.prepare(
+    'SELECT last_synced_at, events_json FROM calendar_sync_state WHERE user_id = ?'
+  )
+    .bind(userId)
+    .first<{ last_synced_at: string; events_json: string }>();
+  if (!state) {
+    return c.json({
+      events: [],
+      syncedAt: null,
+      registeredCount: 0,
+      discardedIds: await discardedEventIds(c.env.DB, userId),
+    });
+  }
+  let events: GoogleCalendarEvent[] = [];
+  try {
+    const parsed = JSON.parse(state.events_json);
+    if (Array.isArray(parsed)) events = parsed;
+  } catch {
+    events = [];
+  }
+  return c.json(await buildCalendarResponse(c.env.DB, userId, events, state.last_synced_at));
+});
+
+function validEventId(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0 && value.length <= 1024;
+}
+
+calendarRoutes.post('/calendar/discarded', requireAuth, async (c) => {
+  const userId = c.get('userId');
+  const body = await c.req.json<Record<string, unknown>>().catch(() => null);
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return c.json({ error: 'Solicitud inválida.' }, 400);
+  }
+  const keys = Object.keys(body);
+  let ids: unknown;
+  if (keys.length === 1 && keys[0] === 'eventId') ids = [body.eventId];
+  else if (keys.length === 1 && keys[0] === 'eventIds') ids = body.eventIds;
+  if (
+    !Array.isArray(ids) ||
+    ids.length === 0 ||
+    ids.length > 1000 ||
+    !ids.every(validEventId)
+  ) {
+    return c.json({ error: 'Evento de calendario inválido.' }, 400);
+  }
+  await c.env.DB.prepare(
+    `INSERT INTO calendar_discarded_events (user_id, calendar_event_id, discarded_at)
+     SELECT ?1, value, ?3 FROM json_each(?2) WHERE true
+     ON CONFLICT(user_id, calendar_event_id) DO NOTHING`
+  )
+    .bind(userId, JSON.stringify([...new Set(ids)]), new Date().toISOString())
+    .run();
+  return c.json({ ok: true, discardedIds: await discardedEventIds(c.env.DB, userId) });
+});
+
+calendarRoutes.delete('/calendar/discarded', requireAuth, async (c) => {
+  const userId = c.get('userId');
+  let body: Record<string, unknown> | null = null;
+  try {
+    body = await c.req.json<Record<string, unknown>>();
+  } catch {
+    body = null;
+  }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return c.json({ error: 'Solicitud inválida.' }, 400);
+  }
+  const keys = Object.keys(body);
+  if (keys.length === 1 && body.all === true) {
+    await c.env.DB.prepare('DELETE FROM calendar_discarded_events WHERE user_id = ?')
+      .bind(userId)
+      .run();
+  } else if (keys.length === 1 && validEventId(body.eventId)) {
+    await c.env.DB.prepare(
+      'DELETE FROM calendar_discarded_events WHERE user_id = ? AND calendar_event_id = ?'
+    )
+      .bind(userId, body.eventId)
+      .run();
+  } else {
+    return c.json({ error: 'Evento de calendario inválido.' }, 400);
+  }
+  return c.json({ ok: true, discardedIds: await discardedEventIds(c.env.DB, userId) });
 });
 
 calendarRoutes.post('/calendar/confirm', requireAuth, async (c) => {
   const body = await c.req.json<{
     eventId: string;
     projectId: string;
-    taskId: string;
+    taskId?: string | null;
+    taskTitle?: string | null;
     note?: string;
     date?: string;
     startTime?: string;
     endTime?: string;
     title?: string;
-  }>();
+  }>().catch(() => null);
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return c.json({ error: 'Solicitud inválida.' }, 400);
+  }
 
   const userId = c.get('userId');
   const role = c.get('userRole');
+
+  if (!validEventId(body.eventId)) {
+    return c.json({ error: 'Evento de calendario inválido.' }, 400);
+  }
+  if (
+    (body.note != null && typeof body.note !== 'string') ||
+    (body.title != null && typeof body.title !== 'string')
+  ) {
+    return c.json({ error: 'Solicitud inválida.' }, 400);
+  }
 
   const dup = await c.env.DB.prepare(
     `SELECT id FROM time_entries WHERE user_id = ? AND calendar_event_id = ?`
@@ -199,6 +340,8 @@ calendarRoutes.post('/calendar/confirm', requireAuth, async (c) => {
   if (isEntryLocked(date, lockDays, role === 'admin')) {
     return c.json({ error: 'Período cerrado.' }, 400);
   }
+  const validation = validateEntryTime(date, startTime, endTime);
+  if (validation) return c.json({ error: validation }, 400);
 
   const slices = (
     await c.env.DB.prepare(
@@ -232,43 +375,53 @@ calendarRoutes.post('/calendar/confirm', requireAuth, async (c) => {
     endTime
   );
 
-  const id = crypto.randomUUID();
-  await c.env.DB.prepare(
-    `INSERT INTO time_entries (
-      id, user_id, project_id, task_id, description, started_at, ended_at,
-      duration_seconds, is_running, source, calendar_event_id
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 'calendar', ?)`
-  )
-    .bind(
-      `entry-${id}`,
-      userId,
-      body.projectId,
-      body.taskId,
-      body.note || `Calendario: ${body.title || body.eventId}`,
-      startedAt,
-      endedAt,
-      durationSeconds,
-      body.eventId
-    )
-    .run();
+  const task = await resolveEntryTask(c.env.DB, {
+    userId,
+    projectId: body.projectId,
+    taskId: body.taskId,
+    taskTitle: body.taskTitle,
+  });
+  if (task.error !== undefined) return c.json({ error: task.error }, task.status);
 
-  if (body.title && body.projectId) {
-    await rememberCalendarMatch(
+  const id = 'entry-' + crypto.randomUUID();
+  const learning =
+    body.title && body.projectId
+      ? rememberEntryMatchStatements(c.env.DB, userId, body.title, body.projectId, id)
+      : [];
+  try {
+    await writeEntryWithTask(
       c.env.DB,
-      userId,
-      body.title,
-      body.projectId,
-      body.taskId || null
+      task,
+      {
+        id,
+        userId,
+        projectId: body.projectId,
+        description: body.note || `Calendario: ${body.title || body.eventId}`,
+        startedAt,
+        endedAt,
+        durationSeconds,
+        source: 'calendar',
+        calendarEventId: body.eventId,
+      },
+      [
+        ...learning,
+        c.env.DB.prepare(
+          'DELETE FROM calendar_discarded_events WHERE user_id = ? AND calendar_event_id = ?'
+        ).bind(userId, body.eventId),
+      ]
     );
+  } catch (error) {
+    return c.json({ error: entryWriteError(error) }, 400);
   }
 
   const row = await c.env.DB.prepare('SELECT * FROM time_entries WHERE id = ?')
-    .bind(`entry-${id}`)
+    .bind(id)
     .first();
   return c.json({
     entry: row ? mapEntry(row as Parameters<typeof mapEntry>[0]) : null,
   });
 });
+
 calendarRoutes.post('/tasks', requireAuth, async (c) => {
   const userId = c.get('userId');
   const role = c.get('userRole');
@@ -334,10 +487,10 @@ calendarRoutes.post('/tasks', requireAuth, async (c) => {
   const assignee = role === 'admin' ? body.assigneeId || userId : userId;
   const id = 'task-' + crypto.randomUUID();
   await c.env.DB.prepare(
-    `INSERT INTO tasks (id, project_id, name, status, assignee_id, estimated_hours, active, created_by)
-     VALUES (?, ?, ?, ?, ?, ?, 1, ?)`
+    `INSERT INTO tasks (id, project_id, name, status, assignee_id, estimated_hours, unestimated, active, created_by)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)`
   )
-    .bind(id, body.projectId, name, body.status || 'To do', assignee, body.estimatedHours ?? 8, userId)
+    .bind(id, body.projectId, name, body.status || 'To do', assignee, ...estimateColumns(body.estimatedHours), userId)
     .run();
   if (body.calendarTitle && body.projectId) {
     await rememberCalendarMatch(c.env.DB, userId, body.calendarTitle, body.projectId, id);
