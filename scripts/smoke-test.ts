@@ -162,8 +162,7 @@ async function main() {
         day: '2-digit',
       }).format(d);
     };
-    const today = bogotaDay(0);
-    const entryDate = today;
+    const entryDate = bogotaDay(-1);
     const slotStart = 100 + (Date.now() % 300);
     const startH = String(Math.floor(slotStart / 60)).padStart(2, '0');
     const startM = String(slotStart % 60).padStart(2, '0');
