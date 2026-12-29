@@ -40,15 +40,18 @@ bootstrapRoutes.get('/bootstrap', requireAuth, async (c) => {
   }>();
 
   const tasksResult = await c.env.DB.prepare(
-    `SELECT id, project_id, name, status, assignee_id, estimated_hours FROM tasks WHERE active = 1`
-  ).all<{
-    id: string;
-    project_id: string;
-    name: string;
-    status: string;
-    assignee_id: string | null;
-    estimated_hours: number;
-  }>();
+    `SELECT t.id, t.project_id, t.name, t.status, t.assignee_id, t.estimated_hours,
+       (? = 1 OR t.assignee_id = ? OR (
+         (t.assignee_id IS NULL OR t.assignee_id = '') AND (
+           t.created_by = ? OR EXISTS (
+             SELECT 1 FROM time_entries te WHERE te.task_id = t.id AND te.user_id = ?
+           )
+         )
+       )) AS can_change_status
+     FROM tasks t WHERE t.active = 1`
+  )
+    .bind(role === 'admin' ? 1 : 0, userId, userId, userId)
+    .all<Parameters<typeof mapTask>[0]>();
 
   const entriesSql =
     role === 'admin'

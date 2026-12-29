@@ -10,6 +10,7 @@ import { calendarRoutes } from './routes/calendar';
 import { reportsRoutes } from './routes/reports';
 import { sheetsRoutes } from './routes/sheets';
 import { tokenRoutes } from './routes/tokens';
+import { taskRoutes } from './routes/tasks';
 
 const app = new Hono<{ Bindings: Env; Variables: AppVars }>();
 
@@ -28,5 +29,6 @@ app.route('/api', calendarRoutes);
 app.route('/api', reportsRoutes);
 app.route('/api', sheetsRoutes);
 app.route('/api', tokenRoutes);
+app.route('/api', taskRoutes);
 
 export default app;

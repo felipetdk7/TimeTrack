@@ -27,6 +27,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { AgentsPanel } from './AgentsPanel';
+import { KanbanBoard } from './Kanban';
 import {
   useTimeTrackStore,
   Project,
@@ -246,6 +247,7 @@ export default function App() {
     discardCalendarSuggestion,
     addTask,
     updateTask,
+    changeTaskStatus,
     deleteTask,
     addProject,
     updateProject,
@@ -784,7 +786,17 @@ export default function App() {
     };
 
     if (editingTask) {
-      await updateTask(editingTask.id, taskData);
+      try {
+        await updateTask(editingTask.id, taskData);
+      } catch (err) {
+        showToast(
+          'error',
+          err instanceof Error && err.message
+            ? err.message
+            : 'No se pudo actualizar la tarea.'
+        );
+        return;
+      }
       showToast('success', 'Tarea actualizada.');
     } else {
       await addTask(taskData);
@@ -1383,6 +1395,24 @@ export default function App() {
     return myTaskIds.has(t.id);
   };
   const visibleTasks = isAdminUser ? tasks : tasks.filter(belongsToMe);
+  const canChangeTaskStatus = (task: Task): boolean => {
+    if (!activeUser) return false;
+    if (isAdminUser) return true;
+    if (task.assignedTo && task.assignedTo !== activeUser.id) return false;
+    if (task.assignedTo === activeUser.id) return true;
+    return Boolean(task.canChangeStatus || myTaskIds.has(task.id));
+  };
+  const moveTask = (task: Task, status: Task['status']) => {
+    void changeTaskStatus(task.id, status).then((result) => {
+      if (!result.success) {
+        showToast(
+          'error',
+          'No se pudo cambiar el estado: ' +
+            (result.error || 'Inténtalo de nuevo.')
+        );
+      }
+    });
+  };
   const myProjectIds = new Set<string>(visibleTasks.map((t) => t.projectId));
   if (activeUser) {
     for (const e of entries) {
@@ -1512,7 +1542,7 @@ export default function App() {
     <div className="min-h-screen bg-slate-50 flex flex-col font-sans">
       {/* GLOBAL TOAST BANNER */}
       {toast && (
-        <div className="fixed bottom-16 md:bottom-5 right-4 z-50 max-w-sm">
+        <div role={toast.type === 'error' ? 'alert' : 'status'} className="fixed bottom-16 md:bottom-5 right-4 z-50 max-w-sm">
           <div
             className={`px-4 py-3 rounded-xl shadow-lg border text-xs font-medium flex items-center justify-between gap-3 ${
               toast.type === 'error'
@@ -2387,32 +2417,11 @@ export default function App() {
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-                {(['To do', 'In progress', 'Done'] as const).map((status) => {
-                  const statusTasks = visibleTasks.filter(
-                    (t) => t.status === status
-                  );
-
-                  return (
-                    <div
-                      key={status}
-                      className="bg-slate-100/80 rounded-xl p-4 border border-slate-200 flex flex-col min-h-[420px] max-h-[650px]"
-                    >
-                      <div className="flex justify-between items-center pb-3 border-b border-slate-200 mb-4 shrink-0">
-                        <span className="text-sm font-bold text-slate-800">
-                          {status === 'To do'
-                            ? 'Por hacer'
-                            : status === 'In progress'
-                            ? 'En progreso'
-                            : 'Terminadas'}
-                        </span>
-                        <span className="font-mono tabular-nums text-xs text-slate-600 font-semibold">
-                          {statusTasks.length}
-                        </span>
-                      </div>
-
-                      <div className="flex-1 overflow-y-auto space-y-3 pr-1">
-                        {statusTasks.map((task) => {
+              <KanbanBoard
+                tasks={visibleTasks}
+                canMove={canChangeTaskStatus}
+                onMove={moveTask}
+                renderCard={(task) => {
                           const proj = projects.find(
                             (p) => p.id === task.projectId
                           );
@@ -2428,145 +2437,135 @@ export default function App() {
                             60;
 
                           return (
-                            <div
-                              key={task.id}
-                              className="bg-white rounded-lg p-4 border border-slate-200 flex flex-col justify-between gap-3"
-                            >
-                              <div>
-                                <div className="flex justify-between items-center mb-1 text-xs text-slate-500">
-                                  <span className="truncate max-w-[140px] font-medium">
-                                    {proj?.name || 'Proyecto'}
-                                  </span>
-                                  <span className="font-mono tabular-nums">
-                                    Est: {task.estimatedHours}h · Reg:{' '}
-                                    {taskLoggedHours.toFixed(1)}h
-                                  </span>
-                                </div>
-                                <h4 className="text-sm font-bold text-slate-900 leading-tight">
-                                  {task.name}
-                                </h4>
-                                {task.description && (
-                                  <p className="text-xs text-slate-500 mt-1 line-clamp-3">
-                                    {task.description}
-                                  </p>
-                                )}
-                              </div>
-
-                              <div className="pt-2 border-t border-slate-100 flex items-center justify-between">
-                                <div className="flex items-center space-x-1.5 overflow-hidden">
-                                  <UserAvatar
-                                    name={assignee?.name}
-                                    avatar={assignee?.avatar}
-                                    size="xs"
-                                  />
-                                  <span className="text-xs text-slate-600 truncate max-w-[110px]">
-                                    {assignee?.name.split(' ')[0] || 'Sin asignar'}
-                                  </span>
-                                </div>
-
-                                <span className="text-xs text-slate-400 shrink-0 font-mono tabular-nums">
-                                  {task.dueDate
-                                    ? task.dueDate
-                                        .split('-')
-                                        .slice(1)
-                                        .reverse()
-                                        .join('/')
-                                    : 'Sin plazo'}
-                                </span>
-                              </div>
-
-                              <div className="flex justify-between items-center gap-2 pt-1">
-                                <select
-                                  value={task.status}
-                                  onChange={(e) =>
-                                    updateTask(task.id, {
-                                      status: e.target.value as Task['status'],
-                                    })
-                                  }
-                                  className="text-xs bg-slate-50 border border-slate-200 px-2 py-1 rounded-md focus:outline-none focus:border-slate-400 cursor-pointer text-slate-700 font-medium"
-                                >
-                                  <option value="To do">Por hacer</option>
-                                  <option value="In progress">
-                                    En progreso
-                                  </option>
-                                  <option value="Done">Terminada</option>
-                                </select>
-
-                                <div>
-                                  {isTimerRunningOnThis ? (
-                                    <button
-                                      onClick={() =>
-                                        setShowStopTimerModal(true)
-                                      }
-                                      className="bg-red-50 text-red-700 border border-red-200 px-2.5 py-1 rounded-md text-xs flex items-center gap-1 font-semibold cursor-pointer"
-                                    >
-                                      <Square className="w-3 h-3 fill-current" />
-                                      Detener
-                                    </button>
-                                  ) : (
-                                    <button
-                                      onClick={() => void startTimer(task.id)}
-                                      disabled={!!timer.taskId}
-                                      className={`px-2.5 py-1 rounded-md text-xs flex items-center gap-1 border font-semibold cursor-pointer ${
-                                        timer.taskId
-                                          ? 'bg-slate-50 text-slate-300 border-slate-200 cursor-not-allowed opacity-60'
-                                          : 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
-                                      }`}
-                                    >
-                                      <Play className="w-3 h-3 fill-current" />
-                                      Medir
-                                    </button>
-                                  )}
-                                </div>
-
-                                {(activeUser.role === 'Admin' || canDeleteTask(task)) && (
-                                  <div className="flex gap-1 ml-auto">
-                                    {activeUser.role === 'Admin' && (
-                                    <button
-                                      onClick={() => {
-                                        setEditingTask(task);
-                                        setTaskName(task.name);
-                                        setTaskDesc(task.description);
-                                        setTaskEst(task.estimatedHours);
-                                        setTaskAssigned(task.assignedTo);
-                                        setTaskProj(task.projectId);
-                                        setTaskStatus(task.status);
-                                        setTaskDueDate(task.dueDate || '');
-                                        setShowTaskModal(true);
-                                      }}
-                                      className="p-1 text-slate-400 hover:text-slate-800 cursor-pointer"
-                                      title="Editar tarea"
-                                    >
-                                      <Edit3 className="w-3.5 h-3.5" />
-                                    </button>
-                                    )}
-                                    <button
-                                      onClick={() => requestDeleteTask(task)}
-                                      className="p-1 text-slate-400 hover:text-red-600 cursor-pointer"
-                                      title="Eliminar tarea"
-                                      aria-label="Eliminar tarea"
-                                    >
-                                      <Trash2 className="w-3.5 h-3.5" />
-                                    </button>
-                                  </div>
-                                )}
-                              </div>
+                            <>
+                          <div>
+                            <div className={'flex justify-between items-center gap-1 mb-1 text-xs text-slate-500' + (canChangeTaskStatus(task) ? ' pr-5' : '')}>
+                              <span className="truncate max-w-[140px] font-medium">
+                                {proj?.name || 'Proyecto'}
+                              </span>
+                              <span className="font-mono tabular-nums whitespace-nowrap">
+                                Est: {task.estimatedHours}h · Reg:{' '}
+                                {taskLoggedHours.toFixed(1)}h
+                              </span>
                             </div>
-                          );
-                        })}
-
-                        {statusTasks.length === 0 && (
-                          <div className="bg-white rounded-lg p-6 text-center border border-dashed border-slate-200">
-                            <p className="text-xs text-slate-400">
-                              No hay tareas en este estado
-                            </p>
+                            <h4 className="text-sm font-bold text-slate-900 leading-tight">
+                              {task.name}
+                            </h4>
+                            {task.description && (
+                              <p className="text-xs text-slate-500 mt-1 line-clamp-3">
+                                {task.description}
+                              </p>
+                            )}
                           </div>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
+
+                          <div className="pt-2 border-t border-slate-100 flex items-center justify-between">
+                            <div className="flex items-center space-x-1.5 overflow-hidden">
+                              <UserAvatar
+                                name={assignee?.name}
+                                avatar={assignee?.avatar}
+                                size="xs"
+                              />
+                              <span className="text-xs text-slate-600 truncate max-w-[110px]">
+                                {assignee?.name.split(' ')[0] || 'Sin asignar'}
+                              </span>
+                            </div>
+
+                            <span className="text-xs text-slate-400 shrink-0 font-mono tabular-nums">
+                              {task.dueDate
+                                ? task.dueDate
+                                    .split('-')
+                                    .slice(1)
+                                    .reverse()
+                                    .join('/')
+                                : 'Sin plazo'}
+                            </span>
+                          </div>
+
+                          <div className="flex justify-between items-center gap-2 pt-1">
+                            <select
+                              value={task.status}
+                              disabled={!canChangeTaskStatus(task)}
+                              aria-label={'Estado de ' + task.name}
+                              title={
+                                canChangeTaskStatus(task)
+                                  ? 'Cambiar estado'
+                                  : 'No tienes permiso para cambiar el estado de esta tarea'
+                              }
+                              onChange={(e) =>
+                                moveTask(task, e.target.value as Task['status'])
+                              }
+                              className="text-xs bg-slate-50 border border-slate-200 px-2 py-1 rounded-md focus:outline-none focus:border-slate-400 cursor-pointer text-slate-700 font-medium"
+                            >
+                              <option value="To do">Por hacer</option>
+                              <option value="In progress">
+                                En progreso
+                              </option>
+                              <option value="Done">Terminada</option>
+                            </select>
+
+                            <div>
+                              {isTimerRunningOnThis ? (
+                                <button
+                                  onClick={() =>
+                                    setShowStopTimerModal(true)
+                                  }
+                                  className="bg-red-50 text-red-700 border border-red-200 px-2.5 py-1 rounded-md text-xs flex items-center gap-1 font-semibold cursor-pointer"
+                                >
+                                  <Square className="w-3 h-3 fill-current" />
+                                  Detener
+                                </button>
+                              ) : (
+                                <button
+                                  onClick={() => void startTimer(task.id)}
+                                  disabled={!!timer.taskId}
+                                  className={`px-2.5 py-1 rounded-md text-xs flex items-center gap-1 border font-semibold cursor-pointer ${
+                                    timer.taskId
+                                      ? 'bg-slate-50 text-slate-300 border-slate-200 cursor-not-allowed opacity-60'
+                                      : 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
+                                  }`}
+                                >
+                                  <Play className="w-3 h-3 fill-current" />
+                                  Medir
+                                </button>
+                              )}
+                            </div>
+
+                            {(activeUser.role === 'Admin' || canDeleteTask(task)) && (
+                              <div className="flex gap-1 ml-auto">
+                                {activeUser.role === 'Admin' && (
+                                <button
+                                  onClick={() => {
+                                    setEditingTask(task);
+                                    setTaskName(task.name);
+                                    setTaskDesc(task.description);
+                                    setTaskEst(task.estimatedHours);
+                                    setTaskAssigned(task.assignedTo);
+                                    setTaskProj(task.projectId);
+                                    setTaskStatus(task.status);
+                                    setTaskDueDate(task.dueDate || '');
+                                    setShowTaskModal(true);
+                                  }}
+                                  className="p-1 text-slate-400 hover:text-slate-800 cursor-pointer"
+                                  title="Editar tarea"
+                                >
+                                  <Edit3 className="w-3.5 h-3.5" />
+                                </button>
+                                )}
+                                <button
+                                  onClick={() => requestDeleteTask(task)}
+                                  className="p-1 text-slate-400 hover:text-red-600 cursor-pointer"
+                                  title="Eliminar tarea"
+                                  aria-label="Eliminar tarea"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                            </>
+                          );
+                }}
+              />
             </div>
           )}
 

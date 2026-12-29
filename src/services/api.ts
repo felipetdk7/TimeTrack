@@ -156,7 +156,7 @@ export const api = {
     calendarTitle?: string;
   }) => apiFetch<{ id: string; existed?: boolean }>('/api/tasks', { method: 'POST', body: JSON.stringify(data) }),
   updateTask: (id: string, data: Partial<import('../data/store').Task>) =>
-    apiFetch(`/api/tasks/${id}`, {
+    apiFetch<{ ok: boolean; task: { id: string; status: import('../data/store').Task['status'] } }>(`/api/tasks/${encodeURIComponent(id)}`, {
       method: 'PATCH',
       body: JSON.stringify({
         name: data.name,

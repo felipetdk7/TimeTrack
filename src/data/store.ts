@@ -1,4 +1,4 @@
-import { useState, useCallback } from 'react';
+import { useState, useCallback, useRef } from 'react';
 import { api, ApiError } from '../services/api';
 
 export interface User {
@@ -26,6 +26,7 @@ export interface Task {
   assignedTo: string;
   status: 'To do' | 'In progress' | 'Done';
   dueDate?: string;
+  canChangeStatus?: boolean;
 }
 
 export interface TimeEntry {
@@ -142,6 +143,12 @@ export const useTimeTrackStore = () => {
   const [isCalendarConnected, setIsCalendarConnected] = useState<boolean>(true);
   const [lastCalendarSync, setLastCalendarSync] = useState<string | null>(null);
 
+  const pendingTaskStatuses = useRef(new Map<string, Task['status']>());
+  const taskStatusChanges = useRef(
+    new Map<string, { revision: number; status: Task['status'] }>()
+  );
+  const taskStatusRevision = useRef(0);
+
   const applyBootstrap = useCallback(
     (data: Awaited<ReturnType<typeof api.bootstrap>>) => {
       setUsers(data.users);
@@ -156,8 +163,19 @@ export const useTimeTrackStore = () => {
   );
 
   const refreshFromServer = useCallback(async () => {
+    const startedAt = taskStatusRevision.current;
     const data = await api.bootstrap();
-    applyBootstrap(data);
+    applyBootstrap({
+      ...data,
+      tasks: data.tasks.map((task) => {
+        const pending = pendingTaskStatuses.current.get(task.id);
+        if (pending) return { ...task, status: pending };
+        const change = taskStatusChanges.current.get(task.id);
+        return change && change.revision > startedAt
+          ? { ...task, status: change.status }
+          : task;
+      }),
+    });
   }, [applyBootstrap]);
 
   const setSessionUser = useCallback(
@@ -421,6 +439,51 @@ export const useTimeTrackStore = () => {
     await refreshFromServer();
   };
 
+  const changeTaskStatus = async (
+    id: string,
+    status: Task['status']
+  ): Promise<{ success: boolean; error?: string }> => {
+    const task = tasks.find((t) => t.id === id);
+    if (!task) return { success: false, error: 'Tarea no encontrada.' };
+    if (pendingTaskStatuses.current.has(id)) {
+      return { success: false, error: 'Espera a que se guarde el cambio anterior.' };
+    }
+    if (task.status === status) return { success: true };
+
+    const previous = task.status;
+    pendingTaskStatuses.current.set(id, status);
+    taskStatusChanges.current.set(id, {
+      revision: ++taskStatusRevision.current,
+      status,
+    });
+    setTasks((prev) => prev.map((t) => (t.id === id ? { ...t, status } : t)));
+
+    let next = status;
+    let result: { success: boolean; error?: string } = { success: true };
+    try {
+      const response = await api.updateTask(id, { status });
+      if (!response.ok || response.task?.status !== status) {
+        throw new Error('El servidor no confirmó el cambio de estado.');
+      }
+    } catch (e) {
+      next = previous;
+      result = {
+        success: false,
+        error:
+          e instanceof Error && e.message
+            ? e.message
+            : 'Error de conexión. Inténtalo de nuevo.',
+      };
+    }
+    pendingTaskStatuses.current.delete(id);
+    taskStatusChanges.current.set(id, {
+      revision: ++taskStatusRevision.current,
+      status: next,
+    });
+    setTasks((prev) => prev.map((t) => (t.id === id ? { ...t, status: next } : t)));
+    return result;
+  };
+
   const deleteTask = async (
     id: string
   ): Promise<{ success: boolean; error?: string }> => {
@@ -611,6 +674,7 @@ export const useTimeTrackStore = () => {
     discardCalendarSuggestion,
     addTask,
     updateTask,
+    changeTaskStatus,
     deleteTask,
     addProject,
     updateProject,

@@ -241,8 +241,8 @@ adminRoutes.post('/admin/tasks', async (c) => {
   }>();
   const id = randomId('task');
   await c.env.DB.prepare(
-    `INSERT INTO tasks (id, project_id, name, status, assignee_id, estimated_hours, active)
-     VALUES (?, ?, ?, ?, ?, ?, 1)`
+    `INSERT INTO tasks (id, project_id, name, status, assignee_id, estimated_hours, active, created_by)
+     VALUES (?, ?, ?, ?, ?, ?, 1, ?)`
   )
     .bind(
       id,
@@ -250,7 +250,8 @@ adminRoutes.post('/admin/tasks', async (c) => {
       body.name,
       body.status || 'To do',
       body.assigneeId || null,
-      body.estimatedHours ?? 8
+      body.estimatedHours ?? 8,
+      c.get('userId')
     )
     .run();
   return c.json({ id });

@@ -334,10 +334,10 @@ calendarRoutes.post('/tasks', requireAuth, async (c) => {
   const assignee = role === 'admin' ? body.assigneeId || userId : userId;
   const id = 'task-' + crypto.randomUUID();
   await c.env.DB.prepare(
-    `INSERT INTO tasks (id, project_id, name, status, assignee_id, estimated_hours, active)
-     VALUES (?, ?, ?, ?, ?, ?, 1)`
+    `INSERT INTO tasks (id, project_id, name, status, assignee_id, estimated_hours, active, created_by)
+     VALUES (?, ?, ?, ?, ?, ?, 1, ?)`
   )
-    .bind(id, body.projectId, name, body.status || 'To do', assignee, body.estimatedHours ?? 8)
+    .bind(id, body.projectId, name, body.status || 'To do', assignee, body.estimatedHours ?? 8, userId)
     .run();
   if (body.calendarTitle && body.projectId) {
     await rememberCalendarMatch(c.env.DB, userId, body.calendarTitle, body.projectId, id);

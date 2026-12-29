@@ -324,9 +324,9 @@ async function ensureTask(
   const id = 'task-' + crypto.randomUUID();
   await db
     .prepare(
-      'INSERT INTO tasks (id, project_id, name, status, assignee_id, estimated_hours, active) VALUES (?, ?, ?, ?, ?, ?, 1)'
+      'INSERT INTO tasks (id, project_id, name, status, assignee_id, estimated_hours, active, created_by) VALUES (?, ?, ?, ?, ?, ?, 1, ?)'
     )
-    .bind(id, projectId, name, 'To do', userId, estimatedHours ?? 8)
+    .bind(id, projectId, name, 'To do', userId, estimatedHours ?? 8, userId)
     .run();
   return { id, existed: false };
 }

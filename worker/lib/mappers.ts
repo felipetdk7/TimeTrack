@@ -48,6 +48,7 @@ export function mapTask(
     status: string;
     assignee_id: string | null;
     estimated_hours: number;
+    can_change_status?: number | null;
   }
 ) {
   const status =
@@ -62,6 +63,7 @@ export function mapTask(
     estimatedHours: row.estimated_hours,
     assignedTo: row.assignee_id || '',
     status: status as 'To do' | 'In progress' | 'Done',
+    canChangeStatus: Boolean(row.can_change_status),
   };
 }
 
