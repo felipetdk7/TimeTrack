@@ -1,5 +1,6 @@
 import type { D1Database } from '@cloudflare/workers-types';
 import type { GoogleCalendarEvent } from './google';
+import { legacyEvent, loadLegacyEntries, matchLegacyEntries } from './calendar-legacy';
 import {
   matchEventToCatalog,
   shouldSkipCalendarTitle,
@@ -61,11 +62,13 @@ export type RegisteredInfo = {
   project: string;
   taskId: string;
   task: string;
+  matchedLegacy?: boolean;
 };
 
 export async function loadRegisteredByEvent(
   db: D1Database,
-  userId: string
+  userId: string,
+  events: GoogleCalendarEvent[] = []
 ): Promise<Map<string, RegisteredInfo>> {
   const rows =
     (
@@ -99,6 +102,21 @@ export async function loadRegisteredByEvent(
       taskId: r.task_id,
       task: r.task_name || '',
     });
+  }
+  if (events.length > 0) {
+    const legacy = matchLegacyEntries(events.map(legacyEvent), await loadLegacyEntries(db, userId));
+    for (const [eventId, { entry: e }] of legacy) {
+      if (map.has(eventId)) continue;
+      map.set(eventId, {
+        entryId: e.id,
+        hours: Math.round(((e.duration_seconds || 0) / 3600) * 100) / 100,
+        projectId: e.project_id,
+        project: e.project_name,
+        taskId: e.task_id,
+        task: e.task_name || '',
+        matchedLegacy: true,
+      });
+    }
   }
   return map;
 }
@@ -140,7 +158,7 @@ export async function buildCalendarRows(
 ) {
   const catalog = await loadCatalog(db);
   const { learned, context } = await loadMatchInputs(db, userId);
-  const registered = await loadRegisteredByEvent(db, userId);
+  const registered = await loadRegisteredByEvent(db, userId, events);
   const discardedIds = await loadDiscardedIds(db, userId);
   const discarded = new Set(discardedIds);
   const lockDays = await loadLockDays(db);
@@ -192,6 +210,7 @@ export async function buildCalendarRows(
             project: reg.project,
             taskId: reg.taskId,
             task: reg.task,
+            ...(reg.matchedLegacy ? { matchedLegacy: true } : {}),
           }
         : null,
     });
@@ -212,6 +231,7 @@ export type ConfirmOutcome = {
   result: 'registered' | 'would_register' | 'already_registered' | 'skipped';
   reason?:
     | 'already_registered'
+    | 'matched_legacy'
     | 'discarded'
     | 'no_project'
     | 'locked'
@@ -242,14 +262,14 @@ export function summarizeConfirm(outcomes: ConfirmOutcome[], dryRun: boolean) {
   const parts: string[] = [];
   const noProject = count('no_project');
   const locked = count('locked');
-  const already = count('already_registered');
+  const already = count('already_registered') + count('matched_legacy');
   const discarded = count('discarded');
   const overlap = count('overlap');
   const other = outcomes.filter(
     (o) =>
       o.result !== 'registered' &&
       o.result !== 'would_register' &&
-      !['no_project', 'locked', 'already_registered', 'discarded', 'overlap'].includes(o.reason || '')
+      !['no_project', 'locked', 'already_registered', 'matched_legacy', 'discarded', 'overlap'].includes(o.reason || '')
   ).length;
   if (noProject) parts.push(noProject + ' sin proyecto');
   if (locked) parts.push(plural(locked, 'bloqueado', 'bloqueados'));
@@ -287,7 +307,7 @@ export async function confirmCalendarEvents(
   const dryRun = options.dryRun === true;
   const catalog = await loadCatalog(db);
   const { learned, context } = await loadMatchInputs(db, user.id);
-  const registered = await loadRegisteredByEvent(db, user.id);
+  const registered = await loadRegisteredByEvent(db, user.id, knownEvents);
   const discarded = new Set(await loadDiscardedIds(db, user.id));
   const lockDays = await loadLockDays(db);
   const byId = new Map(knownEvents.map((e) => [e.id, e]));
@@ -327,7 +347,7 @@ export async function confirmCalendarEvents(
       outcomes.push({
         ...base,
         result: 'already_registered',
-        reason: 'already_registered',
+        reason: existing.matchedLegacy ? 'matched_legacy' : 'already_registered',
         entryId: existing.entryId,
         projectId: existing.projectId,
         project: existing.project,

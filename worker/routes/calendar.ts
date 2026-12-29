@@ -1,4 +1,5 @@
 import type { D1Database } from '@cloudflare/workers-types';
+import { legacyEvent, loadLegacyEntries, matchLegacyEntries } from '../lib/calendar-legacy';
 import type { GoogleCalendarEvent } from '../lib/google';
 import { Hono } from 'hono';
 import type { Env, AppVars } from '../env';
@@ -295,6 +296,42 @@ calendarRoutes.post('/calendar/confirm', requireAuth, async (c) => {
     .first();
   if (dup) {
     return c.json({ error: 'Evento ya registrado.' }, 400);
+  }
+
+  {
+    const synced = await loadSyncedEvents(c.env.DB, userId);
+    const stored = synced.events.find((e) => e.id === body.eventId);
+    const targets = stored ? [legacyEvent(stored)] : [];
+    if (
+      typeof body.date === 'string' &&
+      typeof body.startTime === 'string' &&
+      typeof body.endTime === 'string'
+    ) {
+      targets.push({
+        id: stored ? body.eventId + ':request' : body.eventId,
+        title: body.title || stored?.title || '',
+        date: body.date,
+        startTime: body.startTime,
+        endTime: body.endTime,
+      });
+    }
+    const others = synced.events.filter((e) => e.id !== body.eventId).map(legacyEvent);
+    const legacy = matchLegacyEntries([...targets, ...others], await loadLegacyEntries(c.env.DB, userId));
+    let found = targets.map((t) => legacy.get(t.id)).find(Boolean);
+    // The requested title may differ from the stored one; also try the saved notes.
+    if (!found && body.note) {
+      const entries = await loadLegacyEntries(c.env.DB, userId);
+      found = matchLegacyEntries(
+        [{ id: body.eventId, title: body.note, date: String(body.date || ''), startTime: String(body.startTime || ''), endTime: String(body.endTime || '') }],
+        entries
+      ).get(body.eventId);
+    }
+    if (found) {
+      return c.json(
+        { error: 'Evento ya registrado.', matched_legacy: true, entryId: found.entry.id },
+        400
+      );
+    }
   }
 
   const date = body.date!;

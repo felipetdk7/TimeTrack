@@ -22,6 +22,7 @@ node scripts/mcp.test.mjs
 node scripts/task-order.test.mjs  # orden de tarjetas; solo Worker y D1 locales
 npm run test:ux-block1       # D1 en memoria y Google Calendar simulado
 npm run test:ux-block2       # bloque 2: vista por día, confirmación por lote, reglas y MCP
+npm run test:calendar-legacy # registros anteriores sin calendar_event_id, deduplicación y backfill
 
 # Base aislada para las pruebas HTTP
 npx wrangler d1 migrations apply timetrack-tif-db --local --env="" --persist-to /tmp/timetrack-test
@@ -362,3 +363,16 @@ jobs:
 3. Escribir P1 junto con las regresiones R1–R4.
 4. Agregar E2E y los casos P2.
 5. Ejecutar todo antes de la [auditoría de seguridad final](./security-audit-checklist.md).
+
+## Registros anteriores sin calendar_event_id
+
+Si un usuario ya tiene una entrada sin `calendar_event_id` en la misma fecha, el evento se considera registrado cuando coinciden inicio y fin, se cruzan al menos un 80 %, empiezan con un máximo de 5 minutos de diferencia y se cruzan, o tienen el mismo título normalizado. Cada entrada se asocia a un solo evento. La vista por día y `timetrack_get_calendar_events` lo muestran como registrado; `confirm-batch`, la confirmación individual, `timetrack_confirm_events` y `timetrack_log_time` con `calendar_event_id` lo omiten e informan `matched_legacy`.
+
+Para vincular esas entradas de forma permanente existe `scripts/calendar-backfill.ts` y `POST /api/admin/calendar-backfill` (solo admin). Ambos simulan por defecto. Solo escriben coincidencias únicas y seguras en entradas con `calendar_event_id` NULL, sin cambiar horas, proyecto ni tarea y sin borrar registros. Antes de aplicar en remoto hay que tomar un bookmark de D1 Time Travel.
+
+```bash
+node --import tsx scripts/calendar-backfill.ts --remote --user persona@example.com
+node --import tsx scripts/calendar-backfill.ts --remote --user persona@example.com --apply --bookmark <bookmark>
+```
+
+Pruebas: `npm run test:calendar-legacy`.

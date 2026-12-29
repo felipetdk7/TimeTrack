@@ -1,5 +1,6 @@
 import type { D1Database } from '@cloudflare/workers-types';
 import type { Env } from './env';
+import { legacyEvent, loadLegacyEntries, matchLegacyEntries, type LegacyEvent, type LegacyMatch } from './lib/calendar-legacy';
 import { hashToken, randomId } from './lib/crypto';
 import { matchEventToCatalog, shouldSkipCalendarTitle } from './lib/calendar-parser';
 import { rememberEntryMatchStatements } from './lib/match-memory';
@@ -330,7 +331,7 @@ async function calendarEvents(env: Env, user: TokenUser, args: Record<string, un
   }
   const catalog = await loadCatalog(env.DB);
   const { learned, context } = await loadMatchInputs(env.DB, user.id);
-  const registeredMap = await loadRegisteredByEvent(env.DB, user.id);
+  const registeredMap = await loadRegisteredByEvent(env.DB, user.id, events);
   const out = [];
   for (const evt of events) {
     if (shouldSkipCalendarTitle(evt.title)) continue;
@@ -348,7 +349,13 @@ async function calendarEvents(env: Env, user: TokenUser, args: Record<string, un
       id: evt.id,
       calendar_event_id: evt.id,
       registered: reg
-        ? { entry_id: reg.entryId, hours: reg.hours, project: reg.project, task: reg.task }
+        ? {
+            entry_id: reg.entryId,
+            hours: reg.hours,
+            project: reg.project,
+            task: reg.task,
+            ...(reg.matchedLegacy ? { matched_legacy: true } : {}),
+          }
         : null,
       title: evt.title,
       date: bogotaDateFromIso(evt.startIso),
@@ -594,6 +601,36 @@ async function logTime(env: Env, user: TokenUser, args: Record<string, unknown>)
   if (timeError) return { error: timeError };
   if (args.notes !== undefined && args.notes !== null && typeof args.notes !== 'string') {
     return { error: 'notes debe ser texto.' };
+  }
+
+  if (calendarEventId) {
+    const synced = await loadSyncedEvents(env.DB, user.id);
+    const stored = synced.events.find((e) => e.id === calendarEventId);
+    const entries = await loadLegacyEntries(env.DB, user.id);
+    const requested: LegacyEvent = {
+      id: calendarEventId,
+      title: (typeof args.notes === 'string' && args.notes.trim()) || stored?.title || '',
+      date,
+      startTime: start,
+      endTime: end,
+    };
+    const others = synced.events.filter((e) => e.id !== calendarEventId).map(legacyEvent);
+    let found: LegacyMatch | undefined;
+    if (stored) found = matchLegacyEntries([legacyEvent(stored), ...others], entries).get(calendarEventId);
+    if (!found) found = matchLegacyEntries([requested, ...others], entries).get(calendarEventId);
+    if (found) {
+      const dup = await env.DB.prepare('SELECT * FROM time_entries WHERE id = ? AND user_id = ?')
+        .bind(found.entry.id, user.id)
+        .first();
+      return {
+        already_registered: true,
+        matched_legacy: true,
+        calendar_event_id: calendarEventId,
+        message: 'Evento ya registrado en una entrada anterior. No se creó otro registro.',
+        entry: dup ? mapEntry(dup as Parameters<typeof mapEntry>[0]) : null,
+        ...(dryRun ? { dry_run: true, canWrite: false } : {}),
+      };
+    }
   }
 
   const lockDays = await loadLockDays(env.DB);
