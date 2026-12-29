@@ -19,6 +19,7 @@ npm run test:smoke           # tsx scripts/smoke-test.ts
 # MCP: terminar antes el Worker del puerto que se vaya a usar y levantar uno aparte
 npx wrangler dev --local --ip 127.0.0.1 --port 8799 --var ENVIRONMENT:development
 node scripts/mcp.test.mjs
+node scripts/task-order.test.mjs  # orden de tarjetas; solo Worker y D1 locales
 ```
 
 | Prueba | Qué cubre hoy |
@@ -26,6 +27,7 @@ node scripts/mcp.test.mjs
 | `scripts/calendar-parser.test.ts` | Formatos `[Proyecto] Tarea` y `CLIENTE - Tarea`, filtros Lunch / Out of office / Festivo, prefijos y palabras clave, títulos ambiguos, historial y una revisión textual de que la UI no usa el primer proyecto como valor por defecto. No necesita servidor. |
 | `scripts/smoke-test.ts` | Levanta `wrangler dev` en 8787 y recorre health, dev-login de Admin y empleado, importación de catálogo, temporizador, entrada manual, cruce de horarios, bloqueo de período, resumen, CSV y rechazo de `/api/entries?userId=all` para un empleado. Acepta `SMOKE_BASE_URL` y `SMOKE_SPAWN_WORKER=0` para reutilizar un Worker ya iniciado. |
 | `scripts/mcp.test.mjs` | Contra `http://127.0.0.1:8799`: creación y hash de tokens, 401 sin token o con token inválido, initialize, notificaciones, ping, tools/list, listar proyectos, crear tarea repetida, registrar tiempo, resumen semanal, Calendar sin conectar, revocación y preflight CORS. |
+| `scripts/task-order.test.mjs` | Contra `http://127.0.0.1:8799`: `PUT /api/tasks/order`, autenticación, visibilidad por usuario, persistencia, validación, columnas grandes y eliminación. Ejecutarlo desde el mismo directorio que usa el Worker local para su D1; acepta `TIMETRACK_TEST_URL` y `TIMETRACK_TEST_PERSIST`. |
 
 El lint actual solo comprueba tipos; todavía no hay ESLint, Vitest, Playwright ni workflows en `.github/workflows/`.
 
@@ -158,7 +160,18 @@ Propuesta: crear `scripts/` o `tests/integration/` con un cliente HTTP por usuar
 - Caso adicional: borrar una tarea sin entradas que solo está referenciada por `calendar_match_rules`. La consulta de `worker/routes/calendar.ts:367-378` no cuenta esa tabla; comprobar que la eliminación no falle o que archive la tarea.
 - `DELETE /api/admin/tasks/:id` siempre archiva.
 
-### A7. Administración, importación y exportación (P1)
+### A6.1. Orden personal de tarjetas (P1)
+
+- Migración aditiva `0004_task_order.sql`: crea `user_task_order` sin modificar clientes, proyectos, tareas ni entradas existentes.
+- `PUT /api/tasks/order` con `{ "status": "To do", "orderedTaskIds": [...] }` guarda el orden y `GET /api/bootstrap` lo devuelve en `taskOrder` tras recargar y en una sesión nueva.
+- Dos usuarios guardan órdenes distintos sobre una tarea compartida; cada uno recibe solo el suyo. Cerrar sesión y entrar con otro usuario no muestra el orden anterior.
+- Sin sesión → 401. Un empleado puede ordenar tareas asignadas a él y tareas donde registró horas o tiene un temporizador. Una lista que incluye una tarea oculta → 403 y no escribe nada. Admin puede ordenar cualquier tarea activa. Enviar `userId` u otros campos desconocidos → 400.
+- Estado inválido, JSON inválido, lista que no es arreglo, ids duplicados o no textuales → 400. Tarea inexistente o archivada → 404. Tarea visible en otra columna → 409.
+- Una columna con más de 100 tareas se guarda correctamente, sin superar el límite de parámetros de D1.
+- Tareas sin posición guardada aparecen al final, en el orden predeterminado.
+- Eliminar o archivar una tarea limpia sus filas de orden; el tablero sigue cargando. Si la tarea se reactiva, aparece como nueva al final.
+
+### A7.### A7. Administración, importación y exportación (P1)
 
 - Toda ruta `/api/admin/*` devuelve 401 sin sesión y 403 a un empleado. El Admin no puede desactivarse a sí mismo; desactivar a B invalida su sesión y sus tokens MCP.
 - Importar el mismo catálogo dos veces como JSON y como CSV (con encabezados en inglés y español, separados por coma, punto y coma o tabulación): mismos ids y mismo número de clientes, proyectos y tareas; la segunda vez `tasksAdded = 0`.
@@ -216,7 +229,10 @@ Propuesta: Playwright contra el Worker local que sirve `dist/`, con una D1 tempo
 - **E5 (P1):** interceptar `PATCH /api/tasks/:id` con 403, 404, 500 y con fallo de red: la tarjeta vuelve a su columna y aparece un mensaje de error (`src/data/store.ts:442-485`).
 - **E6 (P2):** soltar en la misma columna, fuera del tablero o cancelar con Escape no envía cambios. **Medir**, **Eliminar** y el selector no inician un arrastre. Una tarea sin permiso no se puede arrastrar.
 - **E7 (P2):** eliminar una tarea con y sin horas mediante el diálogo de confirmación; cancelar no elimina nada.
-- **E8 (P1):** mostrar el error de período cerrado en la UI sin crear la entrada.
+- **E7a (P1):** reordenar dentro de **Por hacer**, **En progreso** y **Terminadas** con ratón hacia arriba y hacia abajo; las demás tarjetas se desplazan con una transición. Repetir con pulsación larga en móvil y con teclado (espacio, flechas arriba/abajo, espacio). Recargar y comprobar que el orden persiste para ese usuario.
+- **E7b (P1):** mover una tarjeta a otra columna y soltarla al inicio, entre dos tarjetas, al final y en una columna vacía. Con teclado, usar flechas izquierda/derecha para cambiar de columna y arriba/abajo para elegir posición. El cambio de estado usa `PATCH /api/tasks/:id` y el orden usa `PUT /api/tasks/order`.
+- **E7c (P1):** interceptar `PUT /api/tasks/order` con 403, 500 o fallo de red: la UI muestra primero el cambio, luego restaura el orden anterior y muestra un mensaje de error. Si falla `PATCH` al cambiar de columna, restaurar columna y orden sin enviar el orden. Si `PATCH` funciona y falla el guardado del orden, conservar el estado ya guardado, restaurar el orden y avisar. Hacer varios reordenamientos rápidos y comprobar que se guardan en secuencia.
+- **E8 (P1):**- **E8 (P1):** mostrar el error de período cerrado en la UI sin crear la entrada.
 - **E9 (P1):** crear un token en **Agentes / MCP**, copiarlo, recargar y comprobar que ya no se muestra; revocarlo y comprobar que `/mcp` devuelve 401.
 - **E10 (P2):** Admin importa catálogo y descarga CSV; un empleado no ve acciones de administración.
 - **E11 (P1):** un evento y una tarea con texto similar a HTML se muestran como texto literal en Calendar, Kanban y reportes.

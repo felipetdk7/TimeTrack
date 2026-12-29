@@ -53,6 +53,18 @@ bootstrapRoutes.get('/bootstrap', requireAuth, async (c) => {
     .bind(role === 'admin' ? 1 : 0, userId, userId, userId)
     .all<Parameters<typeof mapTask>[0]>();
 
+  const orderResult = await c.env.DB.prepare(
+    'SELECT o.task_id, o.position FROM user_task_order o JOIN tasks t ON t.id = o.task_id ' +
+    'WHERE o.user_id = ?1 AND t.active = 1 AND (?2 = 1 OR t.assignee_id = ?1 OR EXISTS ( ' +
+    'SELECT 1 FROM time_entries te WHERE te.task_id = t.id AND te.user_id = ?1))'
+  )
+    .bind(userId, role === 'admin' ? 1 : 0)
+    .all<{ task_id: string; position: number }>();
+  const taskOrder: Record<string, number> = {};
+  for (const row of orderResult.results || []) {
+    taskOrder[row.task_id] = row.position;
+  }
+
   const entriesSql =
     role === 'admin'
       ? `SELECT * FROM time_entries WHERE is_running = 0 ORDER BY started_at DESC LIMIT 5000`
@@ -90,6 +102,7 @@ bootstrapRoutes.get('/bootstrap', requireAuth, async (c) => {
     users: (usersResult.results || []).map(mapUser),
     projects: (projectsResult.results || []).map(mapProject),
     tasks: (tasksResult.results || []).map(mapTask),
+    taskOrder,
     entries: (entriesResult.results || []).map((r: Record<string, unknown>) =>
       mapEntry(r as Parameters<typeof mapEntry>[0])
     ),

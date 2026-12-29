@@ -56,6 +56,7 @@ export const api = {
       users: import('../data/store').User[];
       projects: import('../data/store').Project[];
       tasks: import('../data/store').Task[];
+      taskOrder?: Record<string, number>;
       entries: import('../data/store').TimeEntry[];
       settings: import('../data/store').SystemSettings;
       timer: import('../data/store').TimerState;
@@ -164,6 +165,11 @@ export const api = {
         assigneeId: data.assignedTo,
         estimatedHours: data.estimatedHours,
       }),
+    }),
+  reorderTasks: (status: import('../data/store').Task['status'], orderedTaskIds: string[]) =>
+    apiFetch<{ ok: boolean; status: string; orderedTaskIds: string[] }>('/api/tasks/order', {
+      method: 'PUT',
+      body: JSON.stringify({ status, orderedTaskIds }),
     }),
   deleteTask: (id: string) =>
     apiFetch(`/api/tasks/${id}`, { method: 'DELETE' }),

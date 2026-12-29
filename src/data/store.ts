@@ -149,6 +149,34 @@ export const useTimeTrackStore = () => {
   );
   const taskStatusRevision = useRef(0);
 
+  type OrderOperation = { orderedTaskIds: string[] };
+  const [taskOrder, setTaskOrder] = useState<Record<string, number>>({});
+  const confirmedTaskOrder = useRef<Record<string, number>>({});
+  const pendingTaskOrders = useRef<OrderOperation[]>([]);
+  const taskOrderQueue = useRef<Promise<void>>(Promise.resolve());
+  const taskOrderRevision = useRef(0);
+  const taskOrderSession = useRef(0);
+  const taskOrderUser = useRef<string | null>(null);
+
+  const publishTaskOrder = useCallback(() => {
+    const next = { ...confirmedTaskOrder.current };
+    for (const operation of pendingTaskOrders.current) {
+      operation.orderedTaskIds.forEach((id, index) => {
+        next[id] = index;
+      });
+    }
+    setTaskOrder(next);
+  }, []);
+
+  const resetTaskOrder = useCallback(() => {
+    taskOrderSession.current++;
+    taskOrderRevision.current++;
+    confirmedTaskOrder.current = {};
+    pendingTaskOrders.current = [];
+    taskOrderUser.current = null;
+    setTaskOrder({});
+  }, []);
+
   const applyBootstrap = useCallback(
     (data: Awaited<ReturnType<typeof api.bootstrap>>) => {
       setUsers(data.users);
@@ -164,7 +192,24 @@ export const useTimeTrackStore = () => {
 
   const refreshFromServer = useCallback(async () => {
     const startedAt = taskStatusRevision.current;
+    const orderStartedAt = taskOrderRevision.current;
+    const session = taskOrderSession.current;
     const data = await api.bootstrap();
+    const loadedUser = data.user?.id || null;
+    if (session === taskOrderSession.current) {
+      if (taskOrderUser.current !== loadedUser) {
+        resetTaskOrder();
+        taskOrderUser.current = loadedUser;
+        confirmedTaskOrder.current = { ...(data.taskOrder || {}) };
+        publishTaskOrder();
+      } else if (
+        orderStartedAt === taskOrderRevision.current &&
+        pendingTaskOrders.current.length === 0
+      ) {
+        confirmedTaskOrder.current = { ...(data.taskOrder || {}) };
+        publishTaskOrder();
+      }
+    }
     applyBootstrap({
       ...data,
       tasks: data.tasks.map((task) => {
@@ -176,11 +221,12 @@ export const useTimeTrackStore = () => {
           : task;
       }),
     });
-  }, [applyBootstrap]);
+  }, [applyBootstrap, publishTaskOrder, resetTaskOrder]);
 
   const setSessionUser = useCallback(
     async (user: User | null) => {
       setActiveUser(user);
+      if (!user) resetTaskOrder();
       if (user) {
         await refreshFromServer();
       } else {
@@ -191,14 +237,15 @@ export const useTimeTrackStore = () => {
         setTimer({ taskId: null, startTime: null });
       }
     },
-    [refreshFromServer]
+    [refreshFromServer, resetTaskOrder]
   );
 
   const clearAuthenticatedUser = useCallback(() => {
     setActiveUser(null);
+    resetTaskOrder();
     setTimer({ taskId: null, startTime: null });
     localStorage.removeItem(DEMO_MODE_KEY);
-  }, []);
+  }, [resetTaskOrder]);
 
   const enterDemoMode = useCallback(async () => {
     const res = await api.devLogin('digital@theideasfactory.com.co');
@@ -484,11 +531,89 @@ export const useTimeTrackStore = () => {
     return result;
   };
 
+  const reorderTasks = (
+    task: Task,
+    status: Task['status'],
+    orderedTaskIds: string[]
+  ): Promise<{ success: boolean; error?: string }> => {
+    const session = taskOrderSession.current;
+    const operation: OrderOperation = { orderedTaskIds };
+    pendingTaskOrders.current.push(operation);
+    taskOrderRevision.current++;
+    publishTaskOrder();
+
+    const changingStatus = task.status !== status;
+    const statusChange = changingStatus
+      ? changeTaskStatus(task.id, status)
+      : Promise.resolve({ success: true } as { success: boolean; error?: string });
+
+    const run = async (): Promise<{ success: boolean; error?: string }> => {
+      let savedStatus = false;
+      try {
+        const changed = await statusChange;
+        if (!changed.success) {
+          return {
+            success: false,
+            error:
+              'No se pudo cambiar el estado: ' +
+              (changed.error || 'Inténtalo de nuevo.'),
+          };
+        }
+        savedStatus = changingStatus;
+        if (session !== taskOrderSession.current) {
+          return { success: false };
+        }
+        const response = await api.reorderTasks(status, orderedTaskIds);
+        if (!response.ok) {
+          throw new Error('El servidor no confirmó el nuevo orden.');
+        }
+        if (session === taskOrderSession.current) {
+          const confirmed = { ...confirmedTaskOrder.current };
+          (response.orderedTaskIds || orderedTaskIds).forEach((id, index) => {
+            confirmed[id] = index;
+          });
+          confirmedTaskOrder.current = confirmed;
+        }
+        return { success: true };
+      } catch (e) {
+        const detail =
+          e instanceof Error && e.message
+            ? e.message
+            : 'Error de conexión. Inténtalo de nuevo.';
+        return {
+          success: false,
+          error: savedStatus
+            ? 'El estado cambió, pero no se pudo guardar el orden: ' + detail
+            : 'No se pudo guardar el orden: ' + detail,
+        };
+      } finally {
+        if (session === taskOrderSession.current) {
+          pendingTaskOrders.current = pendingTaskOrders.current.filter(
+            (item) => item !== operation
+          );
+          taskOrderRevision.current++;
+          publishTaskOrder();
+        }
+      }
+    };
+
+    const result = taskOrderQueue.current.then(run, run);
+    taskOrderQueue.current = result.then(
+      () => undefined,
+      () => undefined
+    );
+    return result;
+  };
+
   const deleteTask = async (
     id: string
   ): Promise<{ success: boolean; error?: string }> => {
     try {
       await api.deleteTask(id);
+      const remaining = { ...confirmedTaskOrder.current };
+      delete remaining[id];
+      confirmedTaskOrder.current = remaining;
+      publishTaskOrder();
       await refreshFromServer();
       return { success: true };
     } catch (e) {
@@ -649,6 +774,7 @@ export const useTimeTrackStore = () => {
     users,
     projects,
     tasks,
+    taskOrder,
     entries,
     calendarEvents,
     settings,
@@ -675,6 +801,7 @@ export const useTimeTrackStore = () => {
     addTask,
     updateTask,
     changeTaskStatus,
+    reorderTasks,
     deleteTask,
     addProject,
     updateProject,

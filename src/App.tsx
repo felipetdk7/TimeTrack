@@ -27,7 +27,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { AgentsPanel } from './AgentsPanel';
-import { KanbanBoard } from './Kanban';
+import { KanbanBoard, sortTasksByPosition } from './Kanban';
 import {
   useTimeTrackStore,
   Project,
@@ -248,6 +248,8 @@ export default function App() {
     addTask,
     updateTask,
     changeTaskStatus,
+    reorderTasks,
+    taskOrder,
     deleteTask,
     addProject,
     updateProject,
@@ -1413,6 +1415,18 @@ export default function App() {
       }
     });
   };
+  const sortedVisibleTasks = sortTasksByPosition(visibleTasks, taskOrder);
+  const reorderKanbanTasks = (
+    task: Task,
+    status: Task['status'],
+    orderedTaskIds: string[]
+  ) => {
+    void reorderTasks(task, status, orderedTaskIds).then((result) => {
+      if (!result.success && result.error) {
+        showToast('error', result.error);
+      }
+    });
+  };
   const myProjectIds = new Set<string>(visibleTasks.map((t) => t.projectId));
   if (activeUser) {
     for (const e of entries) {
@@ -2418,9 +2432,10 @@ export default function App() {
               </div>
 
               <KanbanBoard
-                tasks={visibleTasks}
+                tasks={sortedVisibleTasks}
                 canMove={canChangeTaskStatus}
                 onMove={moveTask}
+                onReorder={reorderKanbanTasks}
                 renderCard={(task) => {
                           const proj = projects.find(
                             (p) => p.id === task.projectId

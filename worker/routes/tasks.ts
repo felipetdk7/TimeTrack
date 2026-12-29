@@ -9,6 +9,102 @@ const PERMISSION =
   "(assignee_id = ? OR ((assignee_id IS NULL OR assignee_id = '') AND (created_by = ? OR EXISTS (SELECT 1 FROM time_entries te WHERE te.task_id = tasks.id AND te.user_id = ?))))";
 const FORBIDDEN = 'No tienes permiso para modificar esta tarea.';
 
+const NORMALIZED_STATUS =
+  "(CASE WHEN t.status IN ('In progress', 'Done') THEN t.status ELSE 'To do' END)";
+
+taskRoutes.put('/tasks/order', requireAuth, async (c) => {
+  const userId = c.get('userId');
+  const admin = c.get('userRole') === 'admin' ? 1 : 0;
+
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    return c.json({ error: 'Solicitud inválida.' }, 400);
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return c.json({ error: 'Solicitud inválida.' }, 400);
+  }
+  const body = raw as Record<string, unknown>;
+  if (
+    Object.keys(body).some((key) => key !== 'status' && key !== 'orderedTaskIds') ||
+    typeof body.status !== 'string' ||
+    !STATUSES.includes(body.status) ||
+    !Array.isArray(body.orderedTaskIds) ||
+    body.orderedTaskIds.length > 5000 ||
+    body.orderedTaskIds.some((id) => typeof id !== 'string' || !id) ||
+    new Set(body.orderedTaskIds).size !== body.orderedTaskIds.length
+  ) {
+    return c.json({ error: 'Orden de tareas inválido.' }, 400);
+  }
+
+  const status = body.status;
+  const ids = body.orderedTaskIds as string[];
+  const submitted = JSON.stringify(ids);
+
+  // Matches the Tareas board: assigned tasks and tasks with the user's time entries.
+  // JSON keeps the number of bound parameters constant for large boards.
+  const scope =
+    '(?1 = 1 OR t.assignee_id = ?2 OR EXISTS (SELECT 1 FROM time_entries te WHERE te.task_id = t.id AND te.user_id = ?2))';
+
+  const found = await c.env.DB.prepare(
+    'SELECT j.value AS id, t.active, ' + NORMALIZED_STATUS + ' AS status, ' +
+    't.id AS existing_id, ' + scope + ' AS visible ' +
+    'FROM json_each(?3) j LEFT JOIN tasks t ON t.id = j.value'
+  )
+    .bind(admin, userId, submitted)
+    .all<{
+      id: string;
+      active: number | null;
+      status: string;
+      existing_id: string | null;
+      visible: number | null;
+    }>();
+
+  for (const row of found.results || []) {
+    if (!row.existing_id || row.active !== 1) {
+      return c.json({ error: 'Tarea no encontrada.' }, 404);
+    }
+    if (!row.visible) {
+      return c.json({ error: 'No tienes permiso para ordenar esta tarea.' }, 403);
+    }
+    if (row.status !== status) {
+      return c.json(
+        { error: 'El estado de una tarea cambió. Actualiza el tablero.' },
+        409
+      );
+    }
+  }
+
+  // Keep previously ordered cards that a partial request omitted.
+  const omitted = await c.env.DB.prepare(
+    'SELECT t.id FROM user_task_order o JOIN tasks t ON t.id = o.task_id ' +
+    'WHERE o.user_id = ?2 AND t.active = 1 AND ' + scope + ' AND ' +
+    NORMALIZED_STATUS + ' = ?3 AND t.id NOT IN (SELECT value FROM json_each(?4)) ' +
+    'ORDER BY o.position, t.rowid'
+  )
+    .bind(admin, userId, status, submitted)
+    .all<{ id: string }>();
+
+  const finalIds = ids.concat((omitted.results || []).map((row) => row.id));
+  const now = new Date().toISOString();
+
+  await c.env.DB.batch([
+    c.env.DB.prepare(
+      'DELETE FROM user_task_order WHERE user_id = ? AND task_id NOT IN (SELECT id FROM tasks WHERE active = 1)'
+    ).bind(userId),
+    c.env.DB.prepare(
+      'INSERT INTO user_task_order (user_id, task_id, position, updated_at) ' +
+      'SELECT ?2, t.id, j.key, ?5 FROM json_each(?4) j JOIN tasks t ON t.id = j.value ' +
+      'WHERE t.active = 1 AND ' + scope + ' AND ' + NORMALIZED_STATUS + ' = ?3 ' +
+      'ON CONFLICT(user_id, task_id) DO UPDATE SET ' +
+      'position = excluded.position, updated_at = excluded.updated_at'
+    ).bind(admin, userId, status, JSON.stringify(finalIds), now),
+  ]);
+
+  return c.json({ ok: true, status, orderedTaskIds: finalIds });
+});
+
 taskRoutes.patch('/tasks/:id', requireAuth, async (c) => {
   const userId = c.get('userId');
   const isAdmin = c.get('userRole') === 'admin';
