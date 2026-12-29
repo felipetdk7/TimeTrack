@@ -19,7 +19,8 @@ import {
 } from './entry-tasks';
 import { bogotaDateFromIso, bogotaTimeFromIso, toMinutes } from './bogota';
 import { entryTimesToIso } from './mappers';
-import { hasOverlap, isEntryLocked, loadLockDays } from './entries-logic';
+import { hasOverlap } from './entries-logic';
+import { loadUserLock } from './unlocks';
 
 export type Catalog = {
   clients: CatalogClient[];
@@ -161,7 +162,7 @@ export async function buildCalendarRows(
   const registered = await loadRegisteredByEvent(db, userId, events);
   const discardedIds = await loadDiscardedIds(db, userId);
   const discarded = new Set(discardedIds);
-  const lockDays = await loadLockDays(db);
+  const { lockDays, isLocked } = await loadUserLock(db, userId, isAdmin);
 
   const rows = [];
   let registeredCount = 0;
@@ -186,7 +187,7 @@ export async function buildCalendarRows(
       status = 'registered';
       registeredCount++;
     } else if (discarded.has(evt.id)) status = 'discarded';
-    else if (isEntryLocked(date, lockDays, isAdmin)) status = 'locked';
+    else if (isLocked(date)) status = 'locked';
     else if (!match.projectId) status = 'unmatched';
     else status = 'pending';
     rows.push({
@@ -309,7 +310,7 @@ export async function confirmCalendarEvents(
   const { learned, context } = await loadMatchInputs(db, user.id);
   const registered = await loadRegisteredByEvent(db, user.id, knownEvents);
   const discarded = new Set(await loadDiscardedIds(db, user.id));
-  const lockDays = await loadLockDays(db);
+  const { isLocked } = await loadUserLock(db, user.id, user.isAdmin);
   const byId = new Map(knownEvents.map((e) => [e.id, e]));
 
   const slices =
@@ -361,7 +362,7 @@ export async function confirmCalendarEvents(
       outcomes.push({ ...base, result: 'skipped', reason: 'discarded' });
       continue;
     }
-    if (isEntryLocked(date, lockDays, user.isAdmin)) {
+    if (isLocked(date)) {
       outcomes.push({ ...base, result: 'skipped', reason: 'locked', error: 'Período cerrado.' });
       continue;
     }

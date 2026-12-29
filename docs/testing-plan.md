@@ -23,6 +23,7 @@ node scripts/task-order.test.mjs  # orden de tarjetas; solo Worker y D1 locales
 npm run test:ux-block1       # D1 en memoria y Google Calendar simulado
 npm run test:ux-block2       # bloque 2: vista por día, confirmación por lote, reglas y MCP
 npm run test:calendar-legacy # registros anteriores sin calendar_event_id, deduplicación y backfill
+npm run test:ux-block3       # bloque 3: cierre de períodos y solicitudes de apertura
 
 # Base aislada para las pruebas HTTP
 npx wrangler d1 migrations apply timetrack-tif-db --local --env="" --persist-to /tmp/timetrack-test
@@ -376,3 +377,15 @@ node --import tsx scripts/calendar-backfill.ts --remote --user persona@example.c
 ```
 
 Pruebas: `npm run test:calendar-legacy`.
+
+## Bloque 3: cierre de períodos y apertura temporal
+
+Mi Semana y Google Calendar muestran un aviso con los días abiertos y los bloqueados, y el encabezado muestra un aviso breve. Un día sigue abierto hasta el final de la fecha más `lockDays`, en hora de Bogotá.
+
+Un empleado usa **Pedir apertura al Admin** para un día o un rango de hasta 31 días, con motivo opcional. La solicitud se guarda en `period_unlock_requests` (migración `0008`) y no envía correo. El Admin la aprueba desde **Configuración**, eligiendo entre 1 y 720 horas (48 por defecto), o la rechaza con una nota. La aprobación solo abre esas fechas para ese usuario hasta su vencimiento y no modifica `lockDays`.
+
+API: `GET` y `POST /api/unlock-requests`; para admins, `GET /api/admin/unlock-requests` y `POST /api/admin/unlock-requests/:id/decision`.
+
+MCP: `timetrack_get_week_summary` y `timetrack_get_calendar_events` aceptan `include_lock_status: true` para devolver el estado de cada día y los días restantes. MCP no permite aprobar solicitudes.
+
+Pruebas: `npm run test:ux-block3`.

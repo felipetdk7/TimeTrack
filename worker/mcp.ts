@@ -1,5 +1,6 @@
 import type { D1Database } from '@cloudflare/workers-types';
 import type { Env } from './env';
+import { loadUserLock, mcpPeriodStatus } from './lib/unlocks';
 import { legacyEvent, loadLegacyEntries, matchLegacyEntries, type LegacyEvent, type LegacyMatch } from './lib/calendar-legacy';
 import { hashToken, randomId } from './lib/crypto';
 import { matchEventToCatalog, shouldSkipCalendarTitle } from './lib/calendar-parser';
@@ -96,6 +97,7 @@ const TOOLS = [
       properties: {
         days_back: { type: 'integer', minimum: 0, maximum: 31, default: 7, description: 'Días anteriores a hoy. 0 y 0 devuelven solo hoy. Máximo 31.' },
         days_ahead: { type: 'integer', minimum: 0, maximum: 31, default: 7, description: 'Días posteriores a hoy. 0 y 0 devuelven solo hoy. Máximo 31.' },
+        include_lock_status: { type: 'boolean', default: false, description: 'Incluye el estado de cierre de cada día, los días restantes y las aperturas temporales. Solo lectura.' },
       },
     },
   },
@@ -165,6 +167,7 @@ const TOOLS = [
       type: 'object',
       properties: {
         week_start: { type: 'string', description: 'YYYY-MM-DD, lunes de la semana' },
+        include_lock_status: { type: 'boolean', default: false, description: 'Incluye el estado de cierre de cada día, los días restantes y las aperturas temporales. Solo lectura.' },
       },
     },
   },
@@ -366,6 +369,11 @@ async function calendarEvents(env: Env, user: TokenUser, args: Record<string, un
       matchSource: match.matchSource || null,
       confidence: match.confidence || null,
     });
+  }
+  if (args.include_lock_status === true) {
+    const dates: string[] = out.map((e) => e.date);
+    for (let i = -back; i <= ahead; i++) dates.push(bogotaDateString(i));
+    return { events: out, period: await mcpPeriodStatus(env.DB, user, dates) };
   }
   return { events: out };
 }
@@ -633,8 +641,8 @@ async function logTime(env: Env, user: TokenUser, args: Record<string, unknown>)
     }
   }
 
-  const lockDays = await loadLockDays(env.DB);
-  const locked = isEntryLocked(date, lockDays, user.role === 'admin');
+  const { lockDays, isLocked } = await loadUserLock(env.DB, user.id, user.role === 'admin');
+  const locked = isLocked(date);
   if (locked && !dryRun) {
     return { error: 'Período cerrado.' };
   }
@@ -793,6 +801,13 @@ async function recordTokenUse(env: Env, user: TokenUser, skip: boolean) {
 }
 
 async function callTool(env: Env, user: TokenUser, name: string, args: Record<string, unknown>) {
+  if (
+    (name === 'timetrack_get_week_summary' || name === 'timetrack_get_calendar_events') &&
+    args.include_lock_status !== undefined &&
+    typeof args.include_lock_status !== 'boolean'
+  ) {
+    return toolText({ error: 'include_lock_status debe ser true o false.' }, true);
+  }
   switch (name) {
     case 'timetrack_list_projects':
       return toolText(await listProjects(env.DB, args));
@@ -816,8 +831,16 @@ async function callTool(env: Env, user: TokenUser, name: string, args: Record<st
       const result = await createTask(env.DB, user.id, args);
       return toolText(result, Boolean((result as { error?: string }).error));
     }
-    case 'timetrack_get_week_summary':
-      return toolText(await weekSummary(env.DB, user.id, args));
+    case 'timetrack_get_week_summary': {
+      const summary = await weekSummary(env.DB, user.id, args);
+      if (args.include_lock_status === true) {
+        return toolText({
+          ...summary,
+          period: await mcpPeriodStatus(env.DB, user, summary.daily.map((d) => d.date)),
+        });
+      }
+      return toolText(summary);
+    }
     default:
       return toolText({ error: 'Herramienta desconocida: ' + name }, true);
   }

@@ -3,11 +3,10 @@ import type { Env, AppVars } from '../env';
 import { requireAuth } from '../middleware/auth';
 import { randomId } from '../lib/crypto';
 import { mapEntry } from '../lib/mappers';
+import { loadUserLock } from '../lib/unlocks';
 import { bogotaDateFromIso, bogotaTimeFromIso } from '../lib/bogota';
 import {
   hasOverlap,
-  isEntryLocked,
-  loadLockDays,
 } from '../lib/entries-logic';
 import { entryTimesToIso } from '../lib/mappers';
 
@@ -77,8 +76,8 @@ timerRoutes.post('/timer/stop', requireAuth, async (c) => {
   const startTime = bogotaTimeFromIso(running.started_at);
   let endTime = bogotaTimeFromIso(endedAt);
 
-  const lockDays = await loadLockDays(c.env.DB);
-  if (isEntryLocked(date, lockDays, role === 'admin')) {
+  const { isLocked } = await loadUserLock(c.env.DB, userId, role === 'admin');
+  if (isLocked(date)) {
     await c.env.DB.prepare('DELETE FROM time_entries WHERE id = ?')
       .bind(running.id)
       .run();

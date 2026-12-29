@@ -28,6 +28,7 @@ import {
 } from 'lucide-react';
 import { AgentsPanel } from './AgentsPanel';
 import { CalendarSyncStatus } from './CalendarSyncStatus';
+import { AdminUnlockPanel, PeriodBanner, PeriodHeaderHint, UnlockRequestDialog } from './PeriodPanels';
 import { AdminPrefixRulesPanel, MyCalendarRulesPanel } from './CalendarRulesPanels';
 import { calendarEmptySummary, describeCalendarSync } from './data/calendarSync';
 import { KanbanBoard, sortTasksByPosition } from './Kanban';
@@ -286,6 +287,8 @@ export default function App() {
     'week' | 'projects' | 'tasks' | 'entries' | 'calendar' | 'reports' | 'settings' | 'agents'
   >('week');
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
+  const [unlockDialog, setUnlockDialog] = useState<{ date?: string } | null>(null);
+  const closeUnlockDialog = useCallback(() => setUnlockDialog(null), []);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [timerNote, setTimerNote] = useState('');
   const [toast, setToast] = useState<ToastMessage | null>(null);
@@ -1654,6 +1657,18 @@ export default function App() {
             isSyncing={isSyncing}
             onSync={() => void handleSyncNow()}
           />
+          <PeriodHeaderHint
+            periods={store.periods}
+            lockDays={settings.lockDays}
+            isAdmin={activeUser.role === 'Admin'}
+            onOpen={() =>
+              setActiveTab(
+                activeUser.role === 'Admin' && (store.periods.data?.pendingCount || 0) > 0
+                  ? 'settings'
+                  : 'week'
+              )
+            }
+          />
         </div>
 
         {/* Authenticated User Info & Actions */}
@@ -1833,6 +1848,12 @@ export default function App() {
                     }`}
                   />
                   <span>Configuración</span>
+                  {(store.periods.data?.pendingCount || 0) > 0 && (
+                    <span className="rounded-full bg-amber-400 text-slate-950 px-1.5 text-xs font-bold">
+                      {store.periods.data?.pendingCount}
+                      <span className="sr-only"> solicitudes de apertura pendientes</span>
+                    </span>
+                  )}
                 </button>
               </>
             )}
@@ -1904,6 +1925,14 @@ export default function App() {
                   </button>
                 </div>
               </div>
+
+              <PeriodBanner
+                periods={store.periods}
+                lockDays={settings.lockDays}
+                isAdmin={activeUser.role === 'Admin'}
+                onRequest={(date) => setUnlockDialog({ date })}
+                onAdmin={() => setActiveTab('settings')}
+              />
 
               {/* Weekly Progress Bar Grid */}
               <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
@@ -2726,9 +2755,16 @@ export default function App() {
                               <td className="px-5 py-3.5 whitespace-nowrap text-center">
                                 <div className="flex items-center justify-center space-x-2">
                                   {isLocked ? (
-                                    <span className="text-xs text-slate-400">
-                                      Bloqueado
-                                    </span>
+                                    <div className="flex flex-col items-center gap-1">
+                                      <span className="text-xs text-slate-400">Bloqueado</span>
+                                      <button
+                                        type="button"
+                                        onClick={() => setUnlockDialog({ date: entry.date })}
+                                        className="text-xs underline text-slate-600 cursor-pointer"
+                                      >
+                                        Pedir apertura al Admin
+                                      </button>
+                                    </div>
                                   ) : (
                                     <>
                                       <button
@@ -2847,6 +2883,14 @@ export default function App() {
                   </div>
                 </div>
               </div>
+
+              <PeriodBanner
+                periods={store.periods}
+                lockDays={settings.lockDays}
+                isAdmin={activeUser.role === 'Admin'}
+                onRequest={(date) => setUnlockDialog({ date })}
+                onAdmin={() => setActiveTab('settings')}
+              />
 
               {isCalendarConnected ? (
                 <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
@@ -3191,7 +3235,14 @@ export default function App() {
                                             )}
                                             {evt.status === 'locked' && (
                                               <p className="text-xs text-rose-700">
-                                                Período cerrado: este evento ya no se puede registrar sin apertura del Admin.
+                                                Período cerrado: este evento ya no se puede registrar sin apertura del Admin.{' '}
+                                                <button
+                                                  type="button"
+                                                  onClick={() => setUnlockDialog({ date: evt.date })}
+                                                  className="underline font-semibold cursor-pointer"
+                                                >
+                                                  Pedir apertura al Admin
+                                                </button>
                                               </p>
                                             )}
                                             {editable && evt.matchedProjectId && (
@@ -3666,6 +3717,7 @@ export default function App() {
                   Reglas de bloqueo de horas, restricción de dominio Google Workspace y roles del equipo.
                 </p>
               </div>
+              <AdminUnlockPanel periods={store.periods} />
 
               <form
                 onSubmit={async (e) => {
@@ -3891,6 +3943,14 @@ export default function App() {
               <AdminPrefixRulesPanel projects={projects} tasks={tasks} />
             </div>
           )}
+          {unlockDialog && activeUser.role !== 'Admin' && (
+            <UnlockRequestDialog
+              periods={store.periods}
+              lockDays={settings.lockDays}
+              initialDate={unlockDialog.date}
+              onClose={closeUnlockDialog}
+            />
+          )}
         </main>
       </div>
 
@@ -4013,6 +4073,12 @@ export default function App() {
                   >
                     <Settings className="w-4 h-4" />
                     <span>Configuración</span>
+                    {(store.periods.data?.pendingCount || 0) > 0 && (
+                      <span className="rounded-full bg-amber-400 text-slate-950 px-1.5 text-xs font-bold">
+                        {store.periods.data?.pendingCount}
+                        <span className="sr-only"> solicitudes de apertura pendientes</span>
+                      </span>
+                    )}
                   </button>
                 </>
               )}

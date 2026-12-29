@@ -5,10 +5,9 @@ import { requireAuth } from '../middleware/auth';
 import { entryTimesToIso, mapEntry } from '../lib/mappers';
 import {
   hasOverlap,
-  isEntryLocked,
-  loadLockDays,
 } from '../lib/entries-logic';
 import { bogotaDateFromIso, bogotaTimeFromIso } from '../lib/bogota';
+import { loadUserLock } from '../lib/unlocks';
 import { randomId } from '../lib/crypto';
 import {
   entryWriteError,
@@ -106,8 +105,8 @@ entriesRoutes.post('/entries', requireAuth, async (c) => {
     return c.json({ error: 'No autorizado' }, 403);
   }
 
-  const lockDays = await loadLockDays(c.env.DB);
-  if (isEntryLocked(body.date, lockDays, role === 'admin')) {
+  const { lockDays, isLocked } = await loadUserLock(c.env.DB, requesterId, role === 'admin');
+  if (isLocked(body.date)) {
     return c.json(
       {
         error: `Período cerrado (${lockDays} días).`,
@@ -227,12 +226,12 @@ entriesRoutes.patch('/entries/:id', requireAuth, async (c) => {
     return c.json({ error: 'No autorizado' }, 403);
   }
 
-  const lockDays = await loadLockDays(c.env.DB);
+  const { isLocked } = await loadUserLock(c.env.DB, requesterId, role === 'admin');
   const date =
     body.date || bogotaDateFromIso(existing.started_at);
   if (
-    isEntryLocked(bogotaDateFromIso(existing.started_at), lockDays, role === 'admin') ||
-    isEntryLocked(date, lockDays, role === 'admin')
+    isLocked(bogotaDateFromIso(existing.started_at)) ||
+    isLocked(date)
   ) {
     return c.json({ error: 'Entrada bloqueada.' }, 400);
   }
@@ -312,14 +311,8 @@ entriesRoutes.delete('/entries/:id', requireAuth, async (c) => {
     return c.json({ error: 'No autorizado' }, 403);
   }
 
-  const lockDays = await loadLockDays(c.env.DB);
-  if (
-    isEntryLocked(
-      bogotaDateFromIso(existing.started_at),
-      lockDays,
-      role === 'admin'
-    )
-  ) {
+  const { isLocked } = await loadUserLock(c.env.DB, c.get('userId'), role === 'admin');
+  if (isLocked(bogotaDateFromIso(existing.started_at))) {
     return c.json({ error: 'Entrada bloqueada.' }, 400);
   }
 

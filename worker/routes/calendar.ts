@@ -1,5 +1,6 @@
 import type { D1Database } from '@cloudflare/workers-types';
 import { legacyEvent, loadLegacyEntries, matchLegacyEntries } from '../lib/calendar-legacy';
+import { loadUserLock } from '../lib/unlocks';
 import type { GoogleCalendarEvent } from '../lib/google';
 import { Hono } from 'hono';
 import type { Env, AppVars } from '../env';
@@ -338,8 +339,8 @@ calendarRoutes.post('/calendar/confirm', requireAuth, async (c) => {
   const startTime = body.startTime!;
   const endTime = body.endTime!;
 
-  const lockDays = await loadLockDays(c.env.DB);
-  if (isEntryLocked(date, lockDays, role === 'admin')) {
+  const { isLocked } = await loadUserLock(c.env.DB, userId, role === 'admin');
+  if (isLocked(date)) {
     return c.json({ error: 'Período cerrado.' }, 400);
   }
   const validation = validateEntryTime(date, startTime, endTime);

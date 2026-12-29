@@ -1,5 +1,6 @@
 import { useState, useCallback, useRef } from 'react';
 import { api, ApiError } from '../services/api';
+import { usePeriods } from './usePeriods';
 
 export interface User {
   id: string;
@@ -360,6 +361,21 @@ export const useTimeTrackStore = () => {
     [activeUser]
   );
 
+  const periods = usePeriods(activeUser?.id || null, () => {
+    const generation = calendarGeneration.current;
+    void api.calendarState().then((state) => {
+      if (generation !== calendarGeneration.current) return;
+      setCalendarEvents(
+        state.events.map((evt) => ({
+          ...evt,
+          status: calendarStatus(evt, new Set<string>(), new Set(state.discardedIds || [])),
+        }))
+      );
+      setDiscardedCalIds(state.discardedIds || []);
+      setCalendarRegisteredCount(state.registeredCount || 0);
+    }).catch(() => undefined);
+  });
+
   const isEntryLocked = (dateStr: string): boolean => {
     if (!settings.lockDays || activeUser?.role === 'Admin') return false;
     const todayBogota = getBogotaDateString(0);
@@ -368,7 +384,11 @@ export const useTimeTrackStore = () => {
     const diffDays = Math.floor(
       (todayDate.getTime() - entryDate.getTime()) / (1000 * 60 * 60 * 24)
     );
-    return diffDays > settings.lockDays;
+    if (diffDays <= settings.lockDays) return false;
+    const now = Date.now();
+    return !periods.unlocks.some(
+      (u) => u.expiresAt > now && u.startDate <= dateStr && u.endDate >= dateStr
+    );
   };
 
   const startTimer = async (taskId: string) => {
@@ -957,6 +977,7 @@ export const useTimeTrackStore = () => {
   };
 
   return {
+    periods,
     users,
     projects,
     tasks,
