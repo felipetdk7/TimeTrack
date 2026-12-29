@@ -440,6 +440,108 @@ try {
     assert.equal(unavailable.isError, false);
   });
 
+  await test('MCP confirms a date range without ids using weekly confirmation rules', async () => {
+    const u = await login('rango');
+    await sql(
+      'UPDATE users SET google_access_token_enc=?, token_expires_at=? WHERE id=?',
+      await encryptSecret('fake-google-token', secret), Date.now() + 3600_000, u.id
+    );
+    await sql("INSERT INTO projects(id,client_id,name) VALUES ('prange','c1','RANGO - WEB')");
+    await sql("INSERT INTO calendar_rules(id,pattern,project_id,task_id,priority) VALUES ('range-rule','RANGO','prange',NULL,100)");
+    const day = bogotaDateString(-1);
+    const locked = bogotaDateString(-8);
+    const first = [
+      event('r-registered','RANGO - registrado',6,7,day),
+      event('r-legacy','RANGO - anterior',7,8,day),
+      event('r-discarded','RANGO - descartado',8,9,day),
+      event('r-unmatched','Zzzzz qqqqq',9,10,day),
+      event('r-locked','RANGO - cerrado',10,11,locked),
+    ];
+    const second = [
+      event('r-pending','RANGO - nuevo trabajo',11,12,day),
+      event('r-pending2','RANGO - segunda actividad',13,14,bogotaDateString(1)),
+      event('r-before','RANGO - antes',11,12,bogotaDateString(-9)),
+      event('r-after','RANGO - después',11,12,bogotaDateString(2)),
+      event('r-lunch','Almuerzo',15,16,day),
+      { id:'r-allday', summary:'RANGO - todo el día', start:{date:day}, end:{date:bogotaDateString(0)} },
+    ];
+    const insert = "INSERT INTO time_entries(id,user_id,project_id,task_id,description,started_at,ended_at,duration_seconds,source,calendar_event_id) VALUES (?,?,'p1','single',?,?,?,3600,?,?)";
+    await sql(insert,'r-e1',u.id,'Registrado',day+'T06:00:00-05:00',day+'T07:00:00-05:00','calendar','r-registered');
+    await sql(insert,'r-e2',u.id,'RANGO - anterior',day+'T07:00:00-05:00',day+'T08:00:00-05:00','manual',null);
+    await sql('INSERT INTO calendar_discarded_events(user_id,calendar_event_id,discarded_at) VALUES (?,?,?)',u.id,'r-discarded',new Date().toISOString());
+
+    let fail = false;
+    const pages: string[] = [];
+    globalThis.fetch = (async (input: any) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+      if (url.hostname !== 'www.googleapis.com' || !url.pathname.endsWith('/events')) {
+        throw new Error('Unexpected external request: ' + url.pathname);
+      }
+      if (fail) return new Response('fail',{status:503});
+      const page = url.searchParams.get('pageToken') || '';
+      pages.push(page);
+      return page
+        ? Response.json({items:second})
+        : Response.json({items:first,nextPageToken:'page2'});
+    }) as typeof fetch;
+
+    const count = async () => (await sql('SELECT COUNT(*) AS n FROM time_entries WHERE user_id=?',u.id))[0].n;
+    const range = {date_from:locked,date_to:bogotaDateString(1)};
+    const preview = await tool(u,'timetrack_confirm_events',{...range,dry_run:true});
+    assert.equal(preview.isError,false,JSON.stringify(preview));
+    assert.equal(preview.dry_run,true);
+    const state = (r:any) => Object.fromEntries(r.results.map((x:any)=>[x.calendar_event_id,x.reason || x.result]));
+    assert.deepEqual(state(preview),{
+      'r-registered':'already_registered',
+      'r-legacy':'matched_legacy',
+      'r-discarded':'discarded',
+      'r-unmatched':'no_project',
+      'r-locked':'locked',
+      'r-pending':'would_register',
+      'r-pending2':'would_register',
+    },JSON.stringify(preview));
+    assert.deepEqual(pages,['','page2']);
+    assert.equal(await count(),2);
+    assert.equal((await sql("SELECT COUNT(*) AS n FROM tasks WHERE project_id='prange'"))[0].n,0);
+    assert.ok(preview.results.filter((x:any)=>x.result==='would_register').every((x:any)=>x.project==='RANGO - WEB' && x.task==='General'));
+
+    for (const bad of [
+      {},
+      {date_from:'2026-02-30',date_to:'2026-03-01'},
+      {date_from:day,date_to:locked},
+      {date_to:day},
+      {date_from:bogotaDateString(-31),date_to:bogotaDateString(0)},
+      {event_ids:[],...range},
+      {...range,dry_run:'true'},
+    ]) {
+      const r = await tool(u,'timetrack_confirm_events',bad);
+      assert.ok(r.error,JSON.stringify({bad,r}));
+    }
+    assert.equal(await count(),2);
+
+    const max = await tool(u,'timetrack_confirm_events',{date_from:bogotaDateString(-30),date_to:bogotaDateString(0),dry_run:true});
+    assert.equal(max.isError,false,JSON.stringify(max));
+
+    const explicit = await tool(u,'timetrack_confirm_events',{event_ids:['r-pending2'],...range,dry_run:true});
+    assert.equal(explicit.results.length,1,JSON.stringify(explicit));
+    assert.equal(explicit.results[0].calendar_event_id,'r-pending2');
+
+    fail = true;
+    const failed = await tool(u,'timetrack_confirm_events',range);
+    assert.ok(failed.error);
+    assert.equal(await count(),2);
+    fail = false;
+
+    const applied = await tool(u,'timetrack_confirm_events',range);
+    assert.equal(applied.counts.registered,2,JSON.stringify(applied));
+    assert.equal(await count(),4);
+    const general = await sql("SELECT name FROM tasks WHERE project_id='prange'");
+    assert.deepEqual(general,[{name:'General'}]);
+    const again = await tool(u,'timetrack_confirm_events',range);
+    assert.equal(again.counts.registered,0,JSON.stringify(again));
+    assert.equal(await count(),4);
+  });
+
   console.log(passed + ' UX block 4 tests passed.');
 } finally {
   globalThis.fetch = originalFetch;

@@ -1,7 +1,7 @@
 import type { D1Database } from '@cloudflare/workers-types';
 import type { Env } from './env';
 import { loadActiveUnlocks, loadUserLock, mcpPeriodStatus } from './lib/unlocks';
-import { dateDiff } from '../src/data/periods';
+import { dateDiff, shiftDate } from '../src/data/periods';
 import { legacyEvent, loadLegacyEntries, matchLegacyEntries, type LegacyEvent, type LegacyMatch } from './lib/calendar-legacy';
 import { hashToken, randomId } from './lib/crypto';
 import { matchEventToCatalog, shouldSkipCalendarTitle } from './lib/calendar-parser';
@@ -105,7 +105,7 @@ const TOOLS = [
   },
   {
     name: 'timetrack_confirm_events',
-    description: 'Confirma eventos de Google Calendar como registros de tiempo del dueño del token. Usa el proyecto sugerido salvo que se indique otro; sin tarea usa General. Omite eventos ya registrados, descartados, sin proyecto o en período cerrado. Es idempotente por calendar_event_id. dry_run muestra qué se registraría sin escribir.',
+    description: 'Confirma eventos de Google Calendar como registros de tiempo del dueño del token. Indica event_ids o selections, o solo date_from y date_to (máximo 31 días) para confirmar todos los eventos pendientes del rango que tengan un proyecto sugerido, igual que Confirmar semana. Usa el proyecto sugerido salvo que se indique otro; sin tarea usa General. Omite eventos ya registrados o coincidentes con registros anteriores, descartados, sin proyecto, con cruce de horario o en período cerrado. Es idempotente por calendar_event_id. dry_run muestra qué se registraría sin escribir. Ejecuta primero con dry_run: true y confirma solo con la aprobación del usuario.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -125,9 +125,9 @@ const TOOLS = [
         },
         days_back: { type: 'integer', minimum: 0, maximum: 31, default: 7 },
         days_ahead: { type: 'integer', minimum: 0, maximum: 31, default: 7 },
-        date_from: { type: 'string', description: 'Opcional. YYYY-MM-DD, inicio de un rango adicional donde buscar los eventos.' },
-        date_to: { type: 'string', description: 'Opcional. YYYY-MM-DD, fin del rango adicional (máximo 62 días).' },
-        dry_run: { type: 'boolean', default: false },
+        date_from: { type: 'string', description: 'YYYY-MM-DD, primer día inclusivo en hora de Bogotá. Si no se envían event_ids ni selections, inicia el rango de eventos pendientes a confirmar. Si se omite date_to, solo ese día.' },
+        date_to: { type: 'string', description: 'YYYY-MM-DD, último día inclusivo en hora de Bogotá. Sin event_ids ni selections, el rango admite hasta 31 días; con ids, sirve para buscar esos eventos (máximo 62 días).' },
+        dry_run: { type: 'boolean', default: false, description: 'Si es true, muestra qué se registraría y qué se omitiría, sin escribir registros.' },
       },
     },
   },
@@ -409,25 +409,65 @@ async function confirmEvents(env: Env, user: TokenUser, args: Record<string, unk
     }
   }
   if (selections.length === 0 || selections.length > 500) {
-    return { error: 'Indica entre 1 y 500 eventos en event_ids o selections.' };
+    if (args.event_ids != null || args.selections != null || (args.date_from === undefined && args.date_to === undefined)) {
+      return { error: 'Indica entre 1 y 500 eventos en event_ids o selections, o un rango con date_from y date_to.' };
+    }
   }
   let requestedRange: { from: string; to: string } | null = null;
   if (args.date_from !== undefined || args.date_to !== undefined) {
     const from = args.date_from;
     const to = args.date_to === undefined ? from : args.date_to;
     if (!isCalendarDate(from) || !isCalendarDate(to) || to < from || dateDiff(from, to) > 61) {
-      return { error: 'Indica date_from y date_to válidos (YYYY-MM-DD), con un rango máximo de 62 días.' };
+      const limit = selections.length === 0 && args.event_ids == null && args.selections == null ? 31 : 62;
+      return { error: 'Indica date_from y date_to válidos (YYYY-MM-DD), con un rango máximo de ' + limit + ' días.' };
     }
     requestedRange = { from, to };
   }
 
   const known = new Map<string, Awaited<ReturnType<typeof fetchCalendarEvents>>[number]>();
-  const synced = await loadSyncedEvents(env.DB, user.id);
+  const rangeOnly = selections.length === 0 && requestedRange !== null;
+  if (rangeOnly && requestedRange) {
+    if (dateDiff(requestedRange.from, requestedRange.to) >= 31) {
+      return { error: 'Para confirmar todos los eventos de un rango, date_from y date_to deben abarcar como máximo 31 días.' };
+    }
+    let rangeToken: string | null = null;
+    try {
+      rangeToken = await getValidAccessToken(env, env.DB, user.id);
+    } catch {
+      rangeToken = null;
+    }
+    if (!rangeToken) {
+      return {
+        error:
+          'Google Calendar no está conectado o la autorización expiró. Vuelve a conectar Google Calendar en la aplicación web de TimeTrack.',
+        needsGoogleAuth: true,
+      };
+    }
+    try {
+      const live = await fetchCalendarEvents(
+        rangeToken,
+        requestedRange.from + 'T00:00:00-05:00',
+        shiftDate(requestedRange.to, 1) + 'T00:00:00-05:00',
+        true
+      );
+      for (const evt of live) {
+        const date = bogotaDateFromIso(evt.startIso);
+        if (!evt.allDay && date >= requestedRange.from && date <= requestedRange.to && !shouldSkipCalendarTitle(evt.title)) {
+          known.set(evt.id, evt);
+        }
+      }
+    } catch {
+      return { error: 'No se pudo leer Google Calendar completo. Inténtalo de nuevo o usa un rango más corto.' };
+    }
+    const ordered = [...known.values()].sort((a, b) => Date.parse(a.startIso) - Date.parse(b.startIso));
+    for (const evt of ordered) selections.push({ eventId: evt.id });
+  }
+  const synced = rangeOnly ? { events: [] } : await loadSyncedEvents(env.DB, user.id);
   for (const evt of synced.events) known.set(evt.id, evt);
 
   let token: string | null = null;
   try {
-    token = await getValidAccessToken(env, env.DB, user.id);
+    if (!rangeOnly) token = await getValidAccessToken(env, env.DB, user.id);
   } catch {
     token = null;
   }
@@ -494,7 +534,7 @@ async function confirmEvents(env: Env, user: TokenUser, args: Record<string, unk
     }
     for (const id of missing.slice(maxDirect)) unresolved.set(id, 'out_of_window');
   }
-  if (known.size === 0 && !token) {
+  if (known.size === 0 && !token && !rangeOnly) {
     return {
       error:
         'Google Calendar no está conectado o la autorización expiró. Vuelve a conectar Google Calendar en la aplicación web de TimeTrack.',
@@ -510,6 +550,7 @@ async function confirmEvents(env: Env, user: TokenUser, args: Record<string, unk
   );
   return {
     dry_run: result.dryRun,
+    ...(rangeOnly && requestedRange ? { date_from: requestedRange.from, date_to: requestedRange.to } : {}),
     summary: result.summary,
     counts: result.counts,
     results: result.results.map((r) => ({

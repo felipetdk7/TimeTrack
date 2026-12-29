@@ -404,3 +404,5 @@ Cada usuario tiene un solo temporizador, visible en el encabezado. Iniciar otra 
 MCP: **timetrack_confirm_events** busca directamente por id los eventos que no están en el rango predeterminado y acepta **date_from** y **date_to** opcionales.
 
 Pruebas: **npm run test:ux-block4**.
+
+Si no se indican ids ni selecciones y se envían date_from y date_to, timetrack_confirm_events confirma los eventos pendientes de ese rango (máximo 31 días) con las reglas de Confirmar semana. También admite dry_run.

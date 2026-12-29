@@ -136,7 +136,8 @@ export type GoogleCalendarEvent = {
 export async function fetchCalendarEvents(
   accessToken: string,
   timeMin: string,
-  timeMax: string
+  timeMax: string,
+  allPages = false
 ): Promise<GoogleCalendarEvent[]> {
   const params = new URLSearchParams({
     timeMin,
@@ -145,16 +146,8 @@ export async function fetchCalendarEvents(
     orderBy: 'startTime',
     maxResults: '250',
   });
-  const res = await fetch(
-    `${CALENDAR_API}/calendars/primary/events?${params.toString()}`,
-    { headers: { Authorization: `Bearer ${accessToken}` } }
-  );
-  if (!res.ok) {
-    throw Object.assign(new Error(`Calendar API error: ${res.status}`), {
-      status: res.status,
-    });
-  }
-  const data = (await res.json()) as {
+  type Page = {
+    nextPageToken?: string;
     items?: Array<{
       id?: string;
       summary?: string;
@@ -162,6 +155,23 @@ export async function fetchCalendarEvents(
       end?: { dateTime?: string; date?: string };
     }>;
   };
+  const data: Page = { items: [] };
+  for (let page = 0; ; page++) {
+    if (page >= 20) throw new Error('Calendar API error: too many pages');
+    const res = await fetch(
+      CALENDAR_API + '/calendars/primary/events?' + params.toString(),
+      { headers: { Authorization: 'Bearer ' + accessToken } }
+    );
+    if (!res.ok) {
+      throw Object.assign(new Error('Calendar API error: ' + res.status), {
+        status: res.status,
+      });
+    }
+    const current = (await res.json()) as Page;
+    data.items!.push(...(current.items || []));
+    if (!allPages || !current.nextPageToken) break;
+    params.set('pageToken', current.nextPageToken);
+  }
   const items = data.items || [];
   const out: GoogleCalendarEvent[] = [];
   for (const item of items) {
