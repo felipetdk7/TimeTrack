@@ -559,3 +559,11 @@ html.dark .bg-emerald-700 {
   .tt-ev-assign > .relative { flex: 1 1 0; min-width: 0; }
   .tt-ev-assign .tt-ev-task { flex: 0 1 104px; min-width: 72px; }
 }
+
+/* Step 1.5: keep project search >= 200px and task select untruncated on desktop */
+@media (min-width: 768px) {
+  .tt-ev { grid-template-columns: 160px 110px minmax(130px, 1fr) minmax(350px, 1.5fr) auto; }
+  .tt-ev-assign { overflow: visible; }
+  .tt-ev-assign > .relative { flex: 1 1 200px; min-width: 200px; max-width: none; }
+  .tt-ev-assign .tt-ev-task { flex: 0 1 140px; min-width: 140px; }
+}

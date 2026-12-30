@@ -141,7 +141,7 @@ function ProjectSearchPicker({
   projects,
   value,
   onChange,
-  placeholder = 'Proyecto…',
+  placeholder = 'Buscar proyecto o cliente…',
 }: {
   projects: PickerProject[];
   value: string;
@@ -170,7 +170,7 @@ function ProjectSearchPicker({
         role="combobox"
         aria-expanded={open}
         value={open ? query : selected ? labelOf(selected) : ''}
-        placeholder={selected ? labelOf(selected) : placeholder + ' Buscar proyecto o cliente'}
+        placeholder={selected ? labelOf(selected) : placeholder}
         onFocus={() => {
           setQuery('');
           setOpen(true);
