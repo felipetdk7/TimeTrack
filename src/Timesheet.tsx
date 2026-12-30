@@ -55,6 +55,9 @@ export function Timesheet({
   tasks,
   onChanged,
   onEditEntry,
+  week: controlledWeek,
+  onWeekChange,
+  embedded = false,
 }: {
   activeUser: User;
   users: User[];
@@ -62,9 +65,17 @@ export function Timesheet({
   tasks: Task[];
   onChanged: () => Promise<void>;
   onEditEntry: (entry: TimeEntry) => void;
+  week?: string;
+  onWeekChange?: (w: string) => void;
+  embedded?: boolean;
 }) {
   const today = bogotaToday();
-  const [week, setWeek] = useState(() => mondayOfWeek(today));
+  const [internalWeek, setInternalWeek] = useState(() => mondayOfWeek(today));
+  const week = controlledWeek ?? internalWeek;
+  const setWeek = (next: string) => {
+    if (onWeekChange) onWeekChange(next);
+    else setInternalWeek(next);
+  };
   const [userId, setUserId] = useState(activeUser.id);
   const [data, setData] = useState<TimesheetData | null>(null);
   const [loading, setLoading] = useState(true);
@@ -292,7 +303,28 @@ export function Timesheet({
   const percent = goal > 0 ? Math.min(100, (total / goal) * 100) : total > 0 ? 100 : 0;
 
   return (
-    <div className="space-y-5" data-testid="timesheet">
+    <div className="space-y-3" data-testid="timesheet">
+      {embedded ? (
+        <div className="tt-wk-tools">
+          {activeUser.role === 'Admin' && (
+            <select
+              aria-label="Usuario de la hoja de horas"
+              value={userId}
+              onChange={(e) => {
+                setUserId(e.target.value);
+                setAdded([]);
+              }}
+              className="border border-slate-300 rounded-md px-2 py-1 text-xs bg-white h-8"
+            >
+              {users.map((u) => (
+                <option key={u.id} value={u.id}>{u.name}</option>
+              ))}
+            </select>
+          )}
+          <span className="tt-spacer" />
+          <span className="text-xs text-text-muted">Haz clic en una celda para escribir las horas · Enter guarda · Tab pasa a la siguiente</span>
+        </div>
+      ) : (
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between pb-3 border-b border-slate-200 gap-3">
         <div>
           <h1 className="text-2xl font-bold tracking-tight text-slate-900">Hoja de horas</h1>
@@ -328,12 +360,14 @@ export function Timesheet({
           </button>
         </div>
       </div>
+      )}
 
       {error && <p role="alert" className="text-sm text-rose-700">{error}</p>}
       {!current && loading && <p className="text-sm text-slate-500">Cargando hoja de horas...</p>}
 
       {current && (
         <>
+          {!embedded && (
           <section className="bg-white border border-slate-200 rounded-xl p-4 space-y-2" data-testid="timesheet-summary">
             <div className="flex flex-wrap items-baseline justify-between gap-2">
               <p className="text-sm font-semibold text-slate-900">
@@ -363,6 +397,7 @@ export function Timesheet({
               </p>
             )}
           </section>
+          )}
 
           {cellError && <p role="alert" className="text-xs text-rose-700">{cellError}</p>}
 
@@ -624,6 +659,12 @@ export function Timesheet({
               </tfoot>
             </table>
           </div>
+
+          {embedded && (
+            <p className="text-xs text-text-muted">
+              Las horas escritas aquí se guardan como registros del día. Los eventos del calendario por revisar siguen en la vista Lista.
+            </p>
+          )}
 
           <ul className="tt-legend" aria-label="Leyenda de la hoja de horas">
             <li><span className="tt-sw" /> Normal</li>

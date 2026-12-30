@@ -2185,6 +2185,20 @@ export default function App() {
                     />
                   </>
                 )}
+
+                {weekView === 'timesheet' && (
+                  <Timesheet
+                    embedded
+                    week={selectedWeek}
+                    onWeekChange={setSelectedWeek}
+                    activeUser={activeUser}
+                    users={users}
+                    projects={projects}
+                    tasks={tasks}
+                    onChanged={refreshFromServer}
+                    onEditEntry={openEditEntryModal}
+                  />
+                )}
               </div>
             );
           })()}
@@ -2659,16 +2673,7 @@ export default function App() {
             </div>
           )}
 
-          {activeTab === 'week' && weekView === 'timesheet' && (
-            <Timesheet
-              activeUser={activeUser}
-              users={users}
-              projects={projects}
-              tasks={tasks}
-              onChanged={refreshFromServer}
-              onEditEntry={openEditEntryModal}
-            />
-          )}
+
 
           {/* TAB 4: HISTORIAL DE HORAS */}
           {activeTab === ('entries' as NavTab) && (
