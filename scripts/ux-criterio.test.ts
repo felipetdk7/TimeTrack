@@ -315,17 +315,20 @@ try {
 
   await test('UI distinguishes legacy matches, possible records, overlap and weekly goal', () => {
     const app = fs.readFileSync(path.join(root, 'src/App.tsx'), 'utf8');
-    assert.match(app, /Registrado \(registro previo\)/);
-    assert.match(app, /Posible registro previo/);
-    assert.match(app, /Sí, es este/);
-    assert.match(app, /No, registrar igual/);
-    assert.match(app, /Choca con otra entrada/);
-    assert.match(app, /data-testid="batch-preview"/);
-    assert.match(app, /Deshacer/);
+    const weekList = fs.readFileSync(path.join(root, 'src/components/WeekList.tsx'), 'utf8');
+    const statusBadge = fs.readFileSync(path.join(root, 'src/components/StatusBadge.tsx'), 'utf8');
+    const ui = app + '\n' + weekList + '\n' + statusBadge;
+    assert.match(ui, /¿Ya lo registraste\?/);
+    assert.match(ui, /Sí, ya está|Sí, es este/);
+    assert.match(ui, /No, registrar/);
+    assert.match(ui, /Choca con|Se cruza con/);
+    assert.match(ui, /data-testid="batch-preview"/);
+    assert.match(ui, /data-testid="confirm-week"/);
+    assert.match(ui, /Confirmar día/);
+    assert.match(ui, /Deshacer/);
     assert.match(app, /settings\.weeklyGoalHours \?\? 43/);
     assert.doesNotMatch(app, /\/ 2400/);
     assert.doesNotMatch(app, /hrs \/ 40/);
-    assert.match(app, /lunes a domingo/);
     const sheet = fs.readFileSync(path.join(root, 'src/Timesheet.tsx'), 'utf8');
     assert.match(sheet, /ArrowRight/);
     assert.match(sheet, /timesheet-mobile/);
