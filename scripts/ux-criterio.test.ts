@@ -9,6 +9,7 @@ import { getPlatformProxy } from 'wrangler';
 import worker from '../worker/index';
 import { encryptSecret } from '../worker/lib/crypto';
 import { bogotaDateString } from '../worker/lib/bogota';
+import { compareLegacy, findPossibleLegacy, legacyStrength, matchLegacyEntries, type LegacyEntry } from '../worker/lib/calendar-legacy';
 import { matchLegacyEntries, planBackfill } from '../worker/lib/calendar-legacy';
 
 const root = path.resolve(import.meta.dirname, '..');
@@ -328,6 +329,94 @@ try {
     const sheet = fs.readFileSync(path.join(root, 'src/Timesheet.tsx'), 'utf8');
     assert.match(sheet, /ArrowRight/);
     assert.match(sheet, /timesheet-mobile/);
+  });
+
+  await test('repeated daily meeting on the same day: only the overlapping event is registered', async () => {
+    const logged = await entry(b, today, '09:00', '09:15', 'Daily TIF', 'p-tif', 't-tif');
+    const saved = googleEvents;
+    const afternoon = ev('daily-afternoon', 'Daily TIF', '15:00', '15:15');
+    const morning = ev('daily-morning', 'Daily TIF', '09:00', '09:15');
+
+    // The morning calendar event is absent, so only the afternoon one competes for the entry.
+    googleEvents = [afternoon] as any;
+    let list = await rows(b);
+    const only = list.find((e) => e.id === 'daily-afternoon');
+    assert.equal(only.status, 'possible', JSON.stringify(only));
+    assert.equal(only.registered ?? null, null);
+    assert.equal(only.possiblePrevious.entryId, logged);
+
+    const mcp = await tool(b, 'timetrack_get_calendar_events', {});
+    const mc = mcp.events.find((e: any) => e.id === 'daily-afternoon');
+    assert.equal(mc.registered, null, JSON.stringify(mc));
+    assert.equal(mc.possible_previous.entry_id, logged);
+
+    const before = await count();
+    const dry = await api(b, 'POST', '/api/calendar/confirm-batch', { events: [{ eventId: 'daily-afternoon', projectId: 'p-tif' }], dryRun: true });
+    assert.equal(dry.json.results[0].reason, 'possible_previous', JSON.stringify(dry.json));
+    const confirm = await tool(b, 'timetrack_confirm_events', { event_ids: ['daily-afternoon'], dry_run: true });
+    assert.equal(confirm.results[0].reason, 'possible_previous', JSON.stringify(confirm));
+    const log = await tool(b, 'timetrack_log_time', {
+      project_id: 'p-tif', date: today, start_time: '15:00', end_time: '15:15',
+      notes: 'Daily TIF', calendar_event_id: 'daily-afternoon', dry_run: true,
+    });
+    assert.equal(log.possible_previous, true, JSON.stringify(log));
+    assert.equal(await count(), before);
+
+    googleEvents = [afternoon, morning] as any;
+    list = await rows(b);
+    const m = list.find((e) => e.id === 'daily-morning');
+    assert.equal(m.status, 'registered', JSON.stringify(m));
+    assert.equal(m.registered.entryId, logged);
+    assert.notEqual(list.find((e) => e.id === 'daily-afternoon').status, 'registered');
+
+    const base: LegacyEntry = {
+      id: 'daily', user_id: 'u', project_id: 'p', task_id: 't', description: 'Daily TIF',
+      started_at: today + 'T09:00:00-05:00', ended_at: today + 'T09:15:00-05:00',
+      duration_seconds: 900, calendar_event_id: null, project_name: 'P', task_name: 'T',
+    };
+    const later = { id: 'later', title: 'DAILY TIF (equipo)', date: today, startTime: '15:00', endTime: '15:15' };
+    assert.equal(compareLegacy(later, base)?.kind, 'same_title');
+    assert.equal(legacyStrength(later, base), 'weak');
+    const projectOnly = { ...later, title: 'Otro asunto' };
+    assert.equal(legacyStrength(projectOnly, base, { projectId: 'p' }), 'weak');
+    assert.equal(legacyStrength(projectOnly, base, { taskId: 't' }), 'weak');
+
+    const adjacent = { ...later, startTime: '09:15', endTime: '09:30' };
+    assert.equal(matchLegacyEntries([adjacent], [base]).size, 0);
+    assert.equal(findPossibleLegacy([adjacent], [base]).get('later')?.entry.id, 'daily');
+
+    const partial = { ...later, startTime: '09:10', endTime: '10:00' };
+    assert.equal(legacyStrength(partial, base), 'strong');
+    assert.equal(legacyStrength({ ...projectOnly, startTime: '09:10', endTime: '10:00' }, base, { projectId: 'p' }), 'strong');
+    assert.equal(legacyStrength({ ...projectOnly, startTime: '09:00', endTime: '09:15' }, base), 'strong');
+
+    await sql('DELETE FROM time_entries WHERE id = ?', logged);
+    googleEvents = saved;
+    await rows(b);
+  });
+
+  await test('the same title on a different day is not a candidate', async () => {
+    const base: LegacyEntry = {
+      id: 'daily-prev', user_id: 'u', project_id: 'p', task_id: 't', description: 'Daily TIF',
+      started_at: yesterday + 'T09:00:00-05:00', ended_at: yesterday + 'T09:15:00-05:00',
+      duration_seconds: 900, calendar_event_id: null, project_name: 'P', task_name: 'T',
+    };
+    for (const [startTime, endTime] of [['09:00', '09:15'], ['15:00', '15:15']]) {
+      const evt = { id: 'next-day', title: 'Daily TIF', date: today, startTime, endTime };
+      assert.equal(compareLegacy(evt, base), null);
+      assert.equal(legacyStrength(evt, base, { projectId: 'p', taskId: 't' }), 'weak');
+      assert.equal(matchLegacyEntries([evt], [base]).size, 0);
+      assert.equal(findPossibleLegacy([evt], [base]).size, 0);
+    }
+    const logged = await entry(b, yesterday, '15:00', '15:15', 'Daily distinto', 'p-tif', 't-tif');
+    const saved = googleEvents;
+    googleEvents = [ev('other-day', 'Daily distinto', '15:00', '15:15', today)] as any;
+    const row = (await rows(b)).find((e) => e.id === 'other-day');
+    assert.notEqual(row.status, 'registered', JSON.stringify(row));
+    assert.notEqual(row.status, 'possible', JSON.stringify(row));
+    assert.equal(row.possiblePrevious ?? null, null);
+    await sql('DELETE FROM time_entries WHERE id = ?', logged);
+    googleEvents = saved;
   });
 
   console.log(passed + ' criterio tests passed.');

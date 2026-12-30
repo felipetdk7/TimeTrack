@@ -192,7 +192,7 @@ try {
     'e-overlap': overlap,
     // e-near starts 4 min apart but covers only 26 of the event's 60 min and the
     // project is not suggested: under the Criterio rules it is only "possible".
-    'e-title': title,
+    // e-title has the same title but no time overlap: only "possible".
   };
 
   await test('day view and MCP show legacy entries as registered without linking', async () => {
@@ -207,13 +207,16 @@ try {
         assert.equal(row.registered.matchedLegacy, true, id);
       }
       assert.notEqual(list.find((e: any) => e.id === 'e-free').status, 'registered');
+      const titleRow = list.find((e: any) => e.id === 'e-title');
+      assert.equal(titleRow.status, 'possible');
+      assert.equal(titleRow.possiblePrevious.entryId, title);
       const nearRow = list.find((e: any) => e.id === 'e-near');
       assert.equal(nearRow.status, 'possible');
       assert.equal(nearRow.possiblePrevious.entryId, near);
       // An entry linked to another event does not mark a second event with the same title.
       assert.notEqual(list.find((e: any) => e.id === 'e-second').status, 'registered');
     }
-    assert.equal(web.json.registeredCount, 4);
+    assert.equal(web.json.registeredCount, 3);
     const mcp = await tool(a, 'timetrack_get_calendar_events', {});
     for (const [id, entryId] of Object.entries(expected)) {
       const row = mcp.events.find((e: any) => e.id === id);
@@ -246,7 +249,7 @@ try {
       });
       assert.equal(batch.status, 200, JSON.stringify(batch.json));
       assert.equal(batch.json.counts.registered, 0);
-      assert.equal(batch.json.counts.skippedAlreadyRegistered, 3);
+      assert.equal(batch.json.counts.skippedAlreadyRegistered, 2);
       for (const r of batch.json.results) {
         assert.equal(r.result, 'already_registered');
         assert.equal(r.reason, 'matched_legacy');
@@ -265,8 +268,8 @@ try {
       eventId: 'e-title', projectId: 'p1', date: today, startTime: '15:00', endTime: '16:00',
       title: 'REUNION CON CLIENTE (semanal)',
     });
-    assert.equal(singleTitle.status, 400);
-    assert.equal(singleTitle.json.entryId, title);
+    assert.equal(singleTitle.status, 409, JSON.stringify(singleTitle.json));
+    assert.match(JSON.stringify(singleTitle.json), /posible registro previo|possible_previous/i);
 
     const mcp = await tool(a, 'timetrack_confirm_events', { event_ids: ids });
     assert.equal(mcp.counts.registered, 0, JSON.stringify(mcp));
@@ -277,9 +280,8 @@ try {
         project_id: 'p1', date: today, start_time: '15:00', end_time: '16:00',
         notes: 'Reunión con cliente', calendar_event_id: 'e-title', dry_run,
       });
-      assert.equal(log.already_registered, true, JSON.stringify(log));
-      assert.equal(log.matched_legacy, true);
-      assert.equal(log.entry.id, title);
+      assert.equal(log.possible_previous, true, JSON.stringify(log));
+      assert.equal(log.entry_id, title);
     }
     assert.equal(await count(), before);
   });

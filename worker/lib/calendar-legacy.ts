@@ -33,20 +33,16 @@ export type LegacySuggestion = { projectId?: string | null; taskId?: string | nu
 /**
  * A previous entry counts as the event only when the project or task matches the
  * suggestion, the overlap covers at least 80% of both durations, or the
- * normalized titles are equivalent. Other candidates are only "possible".
+ * normalized titles are equivalent. All of these require a positive time overlap
+ * (or exact same_time). Other candidates are only "possible".
  */
 export function legacyStrength(
   evt: LegacyEvent,
   entry: LegacyEntry,
   suggestion?: LegacySuggestion | null
 ): 'strong' | 'weak' {
-  const title = calendarHistoryKey(evt.title || '');
-  const desc = calendarHistoryKey(entry.description || '');
-  if (title && desc && title === desc) return 'strong';
-  if (suggestion) {
-    if (suggestion.projectId && suggestion.projectId === entry.project_id) return 'strong';
-    if (suggestion.taskId && suggestion.taskId === entry.task_id) return 'strong';
-  }
+  if (!entry.started_at || !Number.isFinite(new Date(entry.started_at).getTime())) return 'weak';
+  if (bogotaDateFromIso(entry.started_at) !== evt.date) return 'weak';
   const es = /^[0-9][0-9]:[0-9][0-9]/.test(evt.startTime) ? toMinutes(evt.startTime) : NaN;
   const ee = /^[0-9][0-9]:[0-9][0-9]/.test(evt.endTime) ? toMinutes(evt.endTime) : NaN;
   const s = clock(entry.started_at);
@@ -56,6 +52,16 @@ export function legacyStrength(
   }
   if (s === null || e === null || !Number.isFinite(es) || !Number.isFinite(ee)) return 'weak';
   const overlap = Math.max(0, Math.min(e, ee) - Math.max(s, es));
+  const sameTime = s === es && e === ee;
+  if (sameTime) return 'strong';
+  if (overlap <= 0) return 'weak';
+  const title = calendarHistoryKey(evt.title || '');
+  const desc = calendarHistoryKey(entry.description || '');
+  if (title && desc && title === desc) return 'strong';
+  if (suggestion) {
+    if (suggestion.projectId && suggestion.projectId === entry.project_id) return 'strong';
+    if (suggestion.taskId && suggestion.taskId === entry.task_id) return 'strong';
+  }
   const eventLen = ee - es;
   const entryLen = e - s;
   if (eventLen > 0 && entryLen > 0 && overlap / eventLen >= 0.8 && overlap / entryLen >= 0.8) return 'strong';
