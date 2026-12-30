@@ -61,6 +61,7 @@ import { extractSpreadsheetId } from './services/googleWorkspace';
 interface ToastMessage {
   type: 'success' | 'error' | 'info';
   text: string;
+  action?: { label: string; onClick: () => void };
 }
 
 interface ConfirmDialogState {
@@ -357,15 +358,15 @@ export default function App() {
   >([]);
 
   const showToast = useCallback(
-    (type: ToastMessage['type'], text: string) => {
-      setToast({ type, text });
+    (type: ToastMessage['type'], text: string, action?: ToastMessage['action']) => {
+      setToast({ type, text, action });
     },
     []
   );
 
   useEffect(() => {
     if (!toast) return;
-    const t = setTimeout(() => setToast(null), 5000);
+    const t = setTimeout(() => setToast(null), toast.action ? 8000 : 5000);
     return () => clearTimeout(t);
   }, [toast]);
 
@@ -1612,7 +1613,23 @@ export default function App() {
             }`}
           >
             <span>{toast.text}</span>
+            {toast.action && (
+              <button
+                type="button"
+                data-testid="toast-action"
+                onClick={() => {
+                  const fn = toast.action?.onClick;
+                  setToast(null);
+                  fn?.();
+                }}
+                className="underline font-semibold shrink-0 cursor-pointer"
+              >
+                {toast.action.label}
+              </button>
+            )}
             <button
+              type="button"
+              aria-label="Cerrar notificación"
               onClick={() => setToast(null)}
               className="opacity-70 hover:opacity-100 cursor-pointer"
             >
@@ -2116,8 +2133,18 @@ export default function App() {
                       }}
                       onDiscardEvent={async (evt) => {
                         const res = await discardCalendarSuggestion(evt.id);
-                        if (!res.success && res.error) showToast('error', res.error);
-                        else showToast('info', 'Evento descartado.');
+                        if (!res.success && res.error) {
+                          showToast('error', res.error);
+                        } else {
+                          showToast('info', 'Evento descartado.', {
+                            label: 'Deshacer',
+                            onClick: async () => {
+                              const r = await restoreCalendarSuggestion(evt.id);
+                              if (!r.success && r.error) showToast('error', r.error);
+                              else showToast('success', 'Evento recuperado.');
+                            },
+                          });
+                        }
                       }}
                       onRestoreEvent={async (evt) => {
                         const res = await restoreCalendarSuggestion(evt.id);
