@@ -161,9 +161,40 @@ export function PeriodBanner({
     <section
       data-testid="period-banner"
       aria-label="Cierre de períodos"
-      className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-slate-800 space-y-2"
+      className="tt-period"
     >
-      <div className="flex flex-wrap items-start justify-between gap-3">
+      <div className="tt-period-line">
+        <Clock className="w-4 h-4 shrink-0" aria-hidden="true" />
+        <p className="tt-period-msg">
+          {lockDays ? info.message + '.' : 'El cierre automático de períodos está desactivado.'}
+          {lockDays > 0 && info.earlier ? ' También siguen abiertos días anteriores: ' + formatRange(info.earlier.start, info.earlier.end) + '.' : ''}
+        </p>
+        <span className="tt-spacer" />
+        <div className="tt-period-actions">
+          {!isAdmin && (lockDays > 0 || requests.length > 0) && (
+            <button
+              type="button"
+              onClick={() => onRequest()}
+              className="rounded-lg bg-slate-900 hover:bg-slate-700 text-white px-3 py-1.5 text-xs font-semibold cursor-pointer"
+            >
+              {lockDays > 0 ? 'Pedir apertura al Admin' : 'Mis solicitudes'}
+            </button>
+          )}
+          {isAdmin && (
+            <button
+              type="button"
+              onClick={onAdmin}
+              className="rounded-lg bg-slate-900 hover:bg-slate-700 text-white px-3 py-1.5 text-xs font-semibold cursor-pointer"
+            >
+              Solicitudes de apertura{pending > 0 ? ' (' + pending + ')' : ''}
+            </button>
+          )}
+        
+        </div>
+      </div>
+      <details className="tt-period-details text-xs">
+        <summary className="tt-period-more">Ver detalle</summary>
+        <div className="tt-period-body space-y-1">
         <div className="space-y-1 min-w-0">
           <p className="font-semibold text-amber-950 flex items-start gap-2">
             <Clock className="w-4 h-4 mt-0.5 shrink-0" />
@@ -207,27 +238,6 @@ export function PeriodBanner({
             <p className="text-xs text-slate-600">Como administrador puedes registrar y editar cualquier fecha.</p>
           )}
         </div>
-        <div className="flex flex-wrap gap-2">
-          {!isAdmin && (lockDays > 0 || requests.length > 0) && (
-            <button
-              type="button"
-              onClick={() => onRequest()}
-              className="rounded-lg bg-slate-900 hover:bg-slate-700 text-white px-3 py-1.5 text-xs font-semibold cursor-pointer"
-            >
-              {lockDays > 0 ? 'Pedir apertura al Admin' : 'Mis solicitudes'}
-            </button>
-          )}
-          {isAdmin && (
-            <button
-              type="button"
-              onClick={onAdmin}
-              className="rounded-lg bg-slate-900 hover:bg-slate-700 text-white px-3 py-1.5 text-xs font-semibold cursor-pointer"
-            >
-              Solicitudes de apertura{pending > 0 ? ' (' + pending + ')' : ''}
-            </button>
-          )}
-        </div>
-      </div>
 
       {!isAdmin && requests.length > 0 && (
         <div className="text-xs flex flex-wrap items-center gap-2" data-testid="latest-unlock-request">
@@ -241,9 +251,8 @@ export function PeriodBanner({
       )}
       {periods.error && <p role="alert" className="text-xs text-rose-700">{periods.error}</p>}
 
+
       {days.length > 0 && (
-        <details className="text-xs">
-          <summary className="cursor-pointer font-semibold text-slate-700">Ver estado por día</summary>
           <ul className="mt-2 grid gap-1 sm:grid-cols-2 lg:grid-cols-3">
             {days.map((date) => {
               const d = dayLockStatus(date, today, lockDays, false, periods.unlocks, now);
@@ -263,8 +272,10 @@ export function PeriodBanner({
               );
             })}
           </ul>
-        </details>
       )}
+
+        </div>
+      </details>
     </section>
   );
 }

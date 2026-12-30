@@ -28,6 +28,7 @@ import {
 } from 'lucide-react';
 import { AgentsPanel } from './AgentsPanel';
 import { ThemeToggle } from './ThemeToggle';
+import { StatusBadge, type StatusKind } from './components/StatusBadge';
 import { CalendarSyncStatus } from './CalendarSyncStatus';
 import { Timesheet, TaskProgress } from './Timesheet';
 import { TaskAssignmentPanel, WeeklyGoalSettings } from './TimesheetAdmin';
@@ -364,6 +365,7 @@ export default function App() {
   // Sync state
   const [isSyncing, setIsSyncing] = useState(false);
   const [showDiscardedCalendar, setShowDiscardedCalendar] = useState(false);
+  const [calendarListFilter, setCalendarListFilter] = useState<'review' | 'registered' | 'discarded' | 'all'>('review');
   const [calendarBatchBusy, setCalendarBatchBusy] = useState(false);
   const [calendarBatchSummary, setCalendarBatchSummary] = useState('');
   const [batchPreview, setBatchPreview] = useState<{
@@ -3019,9 +3021,9 @@ export default function App() {
               />
 
               {isCalendarConnected ? (
-                <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
                   {/* Left Sidebar Info */}
-                  <div className="lg:col-span-1 space-y-4">
+                  <div className="space-y-4">
                     <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
                       <div>
                         <h3 className="text-sm font-bold text-slate-900">
@@ -3091,34 +3093,49 @@ export default function App() {
                   <MyCalendarRulesPanel projects={projects} tasks={tasks} />
 
                   {/* Events List */}
-                  <div className="lg:col-span-2 space-y-3">
+                  <div className="lg:col-span-2 space-y-3 tt-calendar-events">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <h3 className="text-base font-bold text-slate-900">
                         Eventos del calendario (±7 días · América/Bogotá)
                       </h3>
                       <div className="flex flex-wrap items-center gap-2">
-                        <button
-                          type="button"
-                          aria-pressed={showDiscardedCalendar}
-                          onClick={() => setShowDiscardedCalendar((v) => !v)}
-                          className="border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 rounded-lg px-3 py-1.5 text-xs font-medium cursor-pointer"
-                        >
-                          {showDiscardedCalendar ? 'Ocultar descartados' : 'Mostrar descartados'} (
-                          {calendarEvents.filter((e) => e.status === 'discarded').length})
-                        </button>
-                        {showDiscardedCalendar && discardedCalIds.length > 0 && (
+                        <div className="tt-seg" role="tablist" aria-label="Filtrar eventos del calendario" data-testid="calendar-filter">
+                          {([
+                            ['review', 'Por revisar', calendarEvents.filter((e) => e.status !== 'confirmed' && e.status !== 'discarded').length],
+                            ['registered', 'Registrados', calendarEvents.filter((e) => e.status === 'confirmed').length],
+                            ['discarded', 'Descartados', calendarEvents.filter((e) => e.status === 'discarded').length],
+                            ['all', 'Todos', calendarEvents.length],
+                          ] as const).map(([id, label, count]) => (
+                            <button
+                              key={id}
+                              type="button"
+                              role="tab"
+                              aria-selected={calendarListFilter === id}
+                              onClick={() => {
+                                setCalendarListFilter(id);
+                                setShowDiscardedCalendar(id === 'discarded' || id === 'all');
+                              }}
+                              className={calendarListFilter === id ? 'on' : undefined}
+                            >
+                              {label}
+                              {id !== 'all' && <span className="num"> · {count}</span>}
+                            </button>
+                          ))}
+                        </div>
+                        {(calendarListFilter === 'discarded' || calendarListFilter === 'all') && discardedCalIds.length > 0 && (
                           <button
                             type="button"
                             onClick={async () => {
                               const res = await restoreAllCalendarSuggestions();
                               if (res.success) {
                                 setShowDiscardedCalendar(false);
+                                setCalendarListFilter('review');
                                 showToast('success', 'Eventos descartados restaurados.');
                               } else if (res.error) {
                                 showToast('error', res.error);
                               }
                             }}
-                            className="border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 rounded-lg px-3 py-1.5 text-xs font-medium cursor-pointer"
+                            className="tt-btn tt-btn-secondary tt-btn-sm"
                           >
                             Restaurar todos
                           </button>
@@ -3139,7 +3156,7 @@ export default function App() {
                             </p>
                             {summary.discarded > 0 && !showDiscardedCalendar && (
                               <p className="text-xs text-slate-500">
-                                Usa Mostrar descartados para restaurar los eventos que quieras registrar.
+                                Usa la pestaña Descartados para restaurar los eventos que quieras registrar.
                               </p>
                             )}
                           </div>
@@ -3160,9 +3177,12 @@ export default function App() {
                     })()}
 
                     {(() => {
-                      const visible = calendarEvents.filter(
-                        (e) => e.status !== 'discarded' || showDiscardedCalendar
-                      );
+                      const visible = calendarEvents.filter((e) => {
+                        if (calendarListFilter === 'all') return true;
+                        if (calendarListFilter === 'registered') return e.status === 'confirmed';
+                        if (calendarListFilter === 'discarded') return e.status === 'discarded';
+                        return e.status !== 'confirmed' && e.status !== 'discarded';
+                      });
                       if (visible.length === 0) return null;
                       const mondayOf = (date: string) => {
                         const d = new Date(date + 'T12:00:00-05:00');
@@ -3192,6 +3212,16 @@ export default function App() {
                       const weekKeys = [...weeks.keys()].sort((a, b) => a.localeCompare(b));
                       const actionable = (evt: CalendarEvent) =>
                         evt.status === 'pending' || evt.status === 'unmatched' || evt.status === 'possible';
+                      // Events a batch confirmation can register: pending/unmatched with a project chosen.
+                      const batchReady = (evt: CalendarEvent) =>
+                        (evt.status === 'pending' || evt.status === 'unmatched') &&
+                        Boolean(calendarPicks[evt.id]?.projectId ?? evt.matchedProjectId);
+                      const bogotaTodayForCalendar = new Intl.DateTimeFormat('en-CA', {
+                        timeZone: 'America/Bogota',
+                        year: 'numeric',
+                        month: '2-digit',
+                        day: '2-digit',
+                      }).format(new Date());
                       const shortDate = (date: string) =>
                         new Date(date + 'T12:00:00-05:00').toLocaleDateString('es-CO', {
                           day: 'numeric',
@@ -3251,43 +3281,56 @@ export default function App() {
                             const weekEvents = [...days.values()].flat();
                             const weekScope = 'Semana del ' + shortDate(wk) + ' al ' + shortDate(addDays(wk, 6));
                             return (
-                              <div key={wk} className="space-y-3" data-testid="calendar-week" data-week={wk}>
-                                <div className="flex flex-wrap items-center justify-between gap-2">
-                                  <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-400">
-                                    {weekScope} (lunes a domingo)
-                                  </p>
-                                  <button
-                                    type="button"
-                                    data-testid="confirm-week"
-                                    disabled={calendarBatchBusy || !weekEvents.some(actionable)}
-                                    onClick={() => void runCalendarBatch(weekEvents, weekScope, weekScope)}
-                                    className="bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed text-white px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer"
-                                  >
-                                    Confirmar semana
-                                  </button>
+                              <section key={wk} className="tt-week" data-testid="calendar-week" data-week={wk}>
+                                <div className="tt-week-head">
+                                  <h3>
+                                    {weekScope} <span className="tt-week-range">(lunes a domingo)</span>
+                                  </h3>
+                                  <span className="tt-spacer" />
+                                  {(() => {
+                                    const n = weekEvents.filter(batchReady).length;
+                                    return (
+                                      <button
+                                        type="button"
+                                        data-testid="confirm-week"
+                                        disabled={calendarBatchBusy || !weekEvents.some(actionable)}
+                                        onClick={() => void runCalendarBatch(weekEvents, weekScope, weekScope)}
+                                        className={'tt-btn ' + (n ? 'tt-btn-primary' : 'tt-btn-secondary')}
+                                      >
+                                        Revisar y confirmar semana <span className="tt-count num">{n}</span>
+                                      </button>
+                                    );
+                                  })()}
                                 </div>
+                                <div className="tt-week-body">
                                 {dayKeys.map((day) => {
                                   const dayEvents = [...days.get(day)!].sort((a, b) =>
                                     a.startTime.localeCompare(b.startTime)
                                   );
                                   return (
-                                    <section
+                                    <div
                                       key={day}
-                                      className="space-y-2"
+                                      className="tt-day"
                                       data-testid="calendar-day"
                                       data-date={day}
                                     >
-                                      <div className="flex items-center justify-between gap-2">
-                                        <h4 className="text-sm font-bold text-slate-800 capitalize">{dayLabel(day)}</h4>
-                                        <button
-                                          type="button"
-                                          data-testid="confirm-day"
-                                          disabled={calendarBatchBusy || !dayEvents.some(actionable)}
-                                          onClick={() => void runCalendarBatch(dayEvents, dayLabel(day), 'Solo ' + dayLabel(day))}
-                                          className="border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 disabled:opacity-50 disabled:cursor-not-allowed text-emerald-700 px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer"
-                                        >
-                                          Confirmar día
-                                        </button>
+                                      <div className={'tt-day-head' + (day === bogotaTodayForCalendar ? ' tt-day-today' : '')}>
+                                        <h4>{dayLabel(day)}</h4>
+                                        <span className="tt-spacer" />
+                                        {(() => {
+                                          const n = dayEvents.filter(batchReady).length;
+                                          return (
+                                            <button
+                                              type="button"
+                                              data-testid="confirm-day"
+                                              disabled={calendarBatchBusy || !dayEvents.some(actionable)}
+                                              onClick={() => void runCalendarBatch(dayEvents, dayLabel(day), 'Solo ' + dayLabel(day))}
+                                              className={'tt-btn tt-btn-sm ' + (n ? 'tt-btn-secondary' : 'tt-btn-secondary')}
+                                            >
+                                              Confirmar día <span className="tt-count num">{n}</span>
+                                            </button>
+                                          );
+                                        })()}
                                       </div>
                                       {dayEvents.map((evt) => {
                                         const matchedProj = projects.find((p) => p.id === evt.matchedProjectId);
@@ -3325,20 +3368,6 @@ export default function App() {
                                                 : !pickedProjectId
                                                   ? 'Sin coincidencia'
                                                   : 'Pendiente';
-                                        const statusClass =
-                                          statusLabel === 'Posible registro previo'
-                                            ? 'bg-violet-50 text-violet-800 border-violet-200'
-                                            : statusLabel === 'Registrado (registro previo)'
-                                              ? 'bg-teal-50 text-teal-800 border-teal-300'
-                                              : statusLabel === 'Registrado'
-                                            ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                                            : statusLabel === 'Descartado'
-                                              ? 'bg-slate-50 text-slate-500 border-slate-200'
-                                              : statusLabel === 'Bloqueado'
-                                                ? 'bg-rose-50 text-rose-700 border-rose-200'
-                                                : statusLabel === 'Sin coincidencia'
-                                                  ? 'bg-slate-50 text-slate-600 border-slate-200'
-                                                  : 'bg-amber-50 text-amber-700 border-amber-200';
                                         const sourceLabel =
                                           evt.matchSource === 'history'
                                             ? 'tu historial'
@@ -3351,76 +3380,103 @@ export default function App() {
                                                   : evt.matchSource === 'suggested'
                                                     ? 'sugerido'
                                                     : '';
+                                        const statusKind: StatusKind =
+                                          statusLabel === 'Registrado (registro previo)'
+                                            ? 'registro-previo'
+                                            : statusLabel === 'Registrado'
+                                              ? 'registrado'
+                                              : statusLabel === 'Posible registro previo'
+                                                ? 'posible'
+                                                : statusLabel === 'Descartado'
+                                                  ? 'descartado'
+                                                  : statusLabel === 'Bloqueado'
+                                                    ? 'bloqueado'
+                                                    : statusLabel === 'Sin coincidencia'
+                                                      ? 'sin-coincidencia'
+                                                      : 'pendiente';
+                                        const reviewLow = editable && evt.status !== 'possible' && evt.confidence === 'low' && Boolean(evt.matchedProjectId);
+                                        const confidenceText =
+                                          editable && evt.confidence && evt.matchedProjectId
+                                            ? (evt.confidence === 'low'
+                                                ? 'Confianza baja'
+                                                : 'Confianza ' + (evt.confidence === 'high' ? 'alta' : 'media')) +
+                                              (sourceLabel ? ' · ' + sourceLabel : '')
+                                            : editable && evt.matchedProjectId
+                                              ? 'Sugerido: ' + (matchedProj?.name || '') + (matchedTsk ? ' / ' + matchedTsk.name : ' / General')
+                                              : '';
+                                        const hasNote =
+                                          (evt.status === 'confirmed' && Boolean(registeredEntry)) ||
+                                          (evt.status === 'possible' && Boolean(evt.possiblePrevious)) ||
+                                          Boolean(evt.overlap && evt.status !== 'confirmed' && evt.status !== 'discarded') ||
+                                          evt.status === 'locked';
 
                                         return (
                                           <div
                                             key={evt.id}
                                             data-testid="calendar-event"
                                             data-status={statusLabel}
-                                            className={
-                                              'bg-white rounded-xl border p-4 flex flex-col gap-2 min-w-0 ' +
-                                              (evt.status === 'confirmed'
-                                                ? 'border-emerald-200'
-                                                : evt.status === 'discarded'
-                                                  ? 'border-slate-100 opacity-90'
-                                                  : 'border-slate-200')
-                                            }
+                                            className={'tt-ev' + (hasNote ? ' tt-ev-note-row' : '') + (evt.status === 'discarded' ? ' tt-ev-discarded' : '')}
                                           >
-                                            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500">
-                                              <span
-                                                className={'font-semibold whitespace-nowrap border rounded-full px-2 py-0.5 ' + statusClass}
-                                              >
-                                                {statusLabel}
-                                              </span>
-                                              {editable && evt.confidence && evt.matchedProjectId && (
-                                                <span
-                                                  className={
-                                                    'whitespace-nowrap ' +
-                                                    (evt.confidence === 'low'
-                                                      ? 'font-semibold text-amber-800 bg-amber-50 border border-amber-200 rounded-full px-2 py-0.5'
-                                                      : evt.confidence === 'medium'
-                                                        ? 'text-slate-600'
-                                                        : 'text-slate-400')
-                                                  }
-                                                >
-                                                  {evt.confidence === 'low' ? 'Revisa: confianza baja' : 'confianza ' + (evt.confidence === 'high' ? 'alta' : 'media')}
-                                                  {sourceLabel ? ' · ' + sourceLabel : ''}
+                                            <div className="tt-ev-status">
+                                              <StatusBadge kind={statusKind} />
+                                              {reviewLow && <StatusBadge kind="revisa" title="Revisa: confianza baja" />}
+                                            </div>
+                                            <div className="tt-ev-time num">
+                                              <b>{evt.startTime}–{evt.endTime}</b> · {formatDuration(evt)}
+                                            </div>
+                                            <div className="tt-ev-title">
+                                              <h5>{evt.title}</h5>
+                                              {confidenceText && <small>{confidenceText}</small>}
+                                            </div>
+                                            <div className="tt-ev-assign">
+                                              {editable && evt.status !== 'possible' && (
+                                                <>
+                                                  <ProjectSearchPicker
+                                                    projects={projects}
+                                                    value={pickedProjectId}
+                                                    onChange={(projectId) =>
+                                                      setCalendarPicks((prev) => ({
+                                                        ...prev,
+                                                        [evt.id]: { projectId, taskId: '' },
+                                                      }))
+                                                    }
+                                                  />
+                                                  <select
+                                                    aria-label={'Tarea para ' + evt.title}
+                                                    value={pickedTaskId}
+                                                    disabled={!pickedProjectId}
+                                                    onChange={(e) =>
+                                                      setCalendarPicks((prev) => ({
+                                                        ...prev,
+                                                        [evt.id]: {
+                                                          projectId: pickedProjectId,
+                                                          taskId: e.target.value,
+                                                        },
+                                                      }))
+                                                    }
+                                                    className="tt-ev-task"
+                                                  >
+                                                    <option value="">
+                                                      {pickedProjectId ? 'General' : 'Elige un proyecto primero'}
+                                                    </option>
+                                                    {projectTasks.map((t) => (
+                                                      <option key={t.id} value={t.id}>
+                                                        {t.name}
+                                                      </option>
+                                                    ))}
+                                                  </select>
+                                                </>
+                                              )}
+                                              {!editable && registeredEntry && (
+                                                <span className="tt-ev-registered">
+                                                  {registeredEntry.project}
+                                                  {registeredEntry.task ? ' / ' + registeredEntry.task : ''}
                                                 </span>
                                               )}
-                                              <span className="font-mono tabular-nums whitespace-nowrap">
-                                                {evt.startTime} - {evt.endTime} · {formatDuration(evt)}
-                                              </span>
-                                              <h5 className="text-sm font-bold text-slate-900 break-words min-w-0">
-                                                {evt.title}
-                                              </h5>
                                             </div>
-
-                                            {evt.status === 'confirmed' && registeredEntry && !legacyRegistered && (
-                                              <p className="text-xs text-emerald-800" data-testid="registered-detail">
-                                                Registrado: {registeredEntry.hours} h en{' '}
-                                                <span className="font-semibold">{registeredEntry.project}</span>
-                                                {registeredEntry.task ? ' / ' + registeredEntry.task : ''}
-                                              </p>
-                                            )}
-                                            {legacyRegistered && registeredEntry && (
-                                              <p className="text-xs text-teal-800" data-testid="legacy-detail">
-                                                Vinculado a un registro anterior: {registeredEntry.hours} h en{' '}
-                                                <span className="font-semibold">{registeredEntry.project}</span>
-                                                {registeredEntry.task ? ' / ' + registeredEntry.task : ''}. No se creó una entrada nueva.
-                                              </p>
-                                            )}
-                                            {evt.status === 'possible' && evt.possiblePrevious && (
-                                              <div className="rounded-lg border border-violet-200 bg-violet-50 px-3 py-2 text-xs text-violet-900 space-y-2" data-testid="possible-previous">
-                                                <p>
-                                                  Posible registro previo: {evt.possiblePrevious.hours} h en{' '}
-                                                  <span className="font-semibold">{evt.possiblePrevious.project}</span>
-                                                  {evt.possiblePrevious.task ? ' / ' + evt.possiblePrevious.task : ''}
-                                                  {' · '}
-                                                  {evt.possiblePrevious.startTime} - {evt.possiblePrevious.endTime}
-                                                  {evt.possiblePrevious.note ? ' · ' + evt.possiblePrevious.note : ''}
-                                                </p>
-                                                <p>El proyecto y la duración no coinciden del todo. ¿Esa entrada corresponde a este evento?</p>
-                                                <div className="flex flex-wrap gap-2">
+                                            <div className="tt-ev-acts">
+                                              {evt.status === 'possible' && evt.possiblePrevious && (
+                                                <>
                                                   <button
                                                     type="button"
                                                     onClick={async () => {
@@ -3428,7 +3484,7 @@ export default function App() {
                                                       if (res.success) showToast('success', 'La entrada quedó vinculada a este evento.');
                                                       else if (res.error) showToast('error', res.error);
                                                     }}
-                                                    className="bg-violet-700 hover:bg-violet-800 text-white px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer"
+                                                    className="tt-btn tt-btn-secondary tt-btn-sm"
                                                   >
                                                     Sí, es este
                                                   </button>
@@ -3439,88 +3495,16 @@ export default function App() {
                                                       if (res.success) showToast('success', 'Puedes registrar este evento normalmente.');
                                                       else if (res.error) showToast('error', res.error);
                                                     }}
-                                                    className="bg-white border border-violet-300 text-violet-800 hover:bg-violet-100 px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer"
+                                                    className="tt-btn tt-btn-primary tt-btn-sm"
                                                   >
                                                     No, registrar igual
                                                   </button>
-                                                </div>
-                                              </div>
-                                            )}
-                                            {evt.overlap && evt.status !== 'confirmed' && evt.status !== 'discarded' && (
-                                              <p className="text-xs text-orange-800 bg-orange-50 border border-orange-200 rounded-lg px-3 py-2" data-testid="overlap-detail">
-                                                Choca con otra entrada: <span className="font-semibold">{evt.overlap.project}</span>
-                                                {evt.overlap.task ? ' / ' + evt.overlap.task : ''} · {evt.overlap.startTime} - {evt.overlap.endTime}
-                                                {evt.overlap.note ? ' · ' + evt.overlap.note : ''}.{' '}
-                                                <button
-                                                  type="button"
-                                                  onClick={() => {
-                                                    const entry = entries.find((e) => e.id === evt.overlap?.entryId);
-                                                    if (entry) openEditEntryModal(entry);
-                                                    else showToast('info', 'La entrada está en el Historial de Horas.');
-                                                  }}
-                                                  className="underline font-semibold cursor-pointer"
-                                                >
-                                                  Ver entrada
-                                                </button>
-                                              </p>
-                                            )}
-                                            {evt.status === 'locked' && (
-                                              <p className="text-xs text-rose-700">
-                                                Período cerrado: este evento ya no se puede registrar sin apertura del Admin.{' '}
-                                                <button
-                                                  type="button"
-                                                  onClick={() => setUnlockDialog({ date: evt.date })}
-                                                  className="underline font-semibold cursor-pointer"
-                                                >
-                                                  Pedir apertura al Admin
-                                                </button>
-                                              </p>
-                                            )}
-                                            {editable && evt.matchedProjectId && (
-                                              <p className="text-xs text-slate-600">
-                                                Sugerido:{' '}
-                                                <span className="font-semibold">{matchedProj?.name}</span>
-                                                {matchedTsk ? ' / ' + matchedTsk.name : ' / General'}
-                                              </p>
-                                            )}
-
-                                            {editable && (
-                                              <div className="flex flex-wrap items-center gap-2 pt-1">
-                                                <ProjectSearchPicker
-                                                  projects={projects}
-                                                  value={pickedProjectId}
-                                                  onChange={(projectId) =>
-                                                    setCalendarPicks((prev) => ({
-                                                      ...prev,
-                                                      [evt.id]: { projectId, taskId: '' },
-                                                    }))
-                                                  }
-                                                />
-                                                <select
-                                                  value={pickedTaskId}
-                                                  disabled={!pickedProjectId}
-                                                  onChange={(e) =>
-                                                    setCalendarPicks((prev) => ({
-                                                      ...prev,
-                                                      [evt.id]: {
-                                                        projectId: pickedProjectId,
-                                                        taskId: e.target.value,
-                                                      },
-                                                    }))
-                                                  }
-                                                  className="w-full sm:w-56 min-w-0 text-xs border border-slate-200 rounded-lg px-2 py-1.5 bg-white disabled:bg-slate-50 disabled:text-slate-400"
-                                                >
-                                                  <option value="">
-                                                    {pickedProjectId ? 'General' : 'Elige un proyecto primero'}
-                                                  </option>
-                                                  {projectTasks.map((t) => (
-                                                    <option key={t.id} value={t.id}>
-                                                      {t.name}
-                                                    </option>
-                                                  ))}
-                                                </select>
-                                                <div className="flex flex-wrap items-center gap-2 sm:ml-auto">
+                                                </>
+                                              )}
+                                              {editable && evt.status !== 'possible' && (
+                                                <>
                                                   <button
+                                                    type="button"
                                                     disabled={!pickedProjectId}
                                                     title={!pickedProjectId ? 'Selecciona un proyecto para confirmar' : undefined}
                                                     onClick={async () => {
@@ -3536,39 +3520,24 @@ export default function App() {
                                                         showToast('success', 'Evento registrado como entrada de tiempo.');
                                                       }
                                                     }}
-                                                    className="bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed text-white px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer flex items-center gap-1"
+                                                    className="tt-btn tt-btn-primary tt-btn-sm"
                                                   >
                                                     <Check className="w-3.5 h-3.5" />
                                                     Confirmar
                                                   </button>
                                                   <button
-                                                    disabled={!pickedProjectId}
-                                                    title={
-                                                      !pickedProjectId
-                                                        ? 'Selecciona un proyecto del catálogo para crear la tarea'
-                                                        : undefined
-                                                    }
-                                                    onClick={() => void createTaskFromCalendarEvent(evt)}
-                                                    className="bg-emerald-50 hover:bg-emerald-100 disabled:opacity-50 disabled:cursor-not-allowed text-emerald-700 border border-emerald-200 px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer flex items-center gap-1"
-                                                  >
-                                                    <CalendarPlus className="w-3.5 h-3.5" />
-                                                    Crear tarea
-                                                  </button>
-                                                  <button
+                                                    type="button"
                                                     onClick={async () => {
                                                       const res = await discardCalendarSuggestion(evt.id);
                                                       if (!res.success && res.error) showToast('error', res.error);
                                                     }}
-                                                    className="bg-white hover:bg-slate-50 text-slate-500 border border-slate-200 px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer inline-flex items-center gap-1"
+                                                    className="tt-btn tt-btn-ghost tt-btn-sm"
                                                   >
-                                                    <Trash2 className="w-3.5 h-3.5" />
                                                     Descartar
                                                   </button>
-                                                </div>
-                                              </div>
-                                            )}
-                                            {evt.status === 'discarded' && (
-                                              <div className="flex justify-end pt-1">
+                                                </>
+                                              )}
+                                              {evt.status === 'discarded' && (
                                                 <button
                                                   type="button"
                                                   onClick={async () => {
@@ -3576,24 +3545,107 @@ export default function App() {
                                                     if (res.success) showToast('success', 'Evento restaurado.');
                                                     else if (res.error) showToast('error', res.error);
                                                   }}
-                                                  className="bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer"
+                                                  className="tt-btn tt-btn-secondary tt-btn-sm"
                                                 >
                                                   Restaurar
                                                 </button>
+                                              )}
+                                              {editable && evt.status !== 'possible' && (
+                                                <details className="tt-menu">
+                                                  <summary className="tt-btn tt-btn-ghost tt-btn-sm" aria-label={'Más acciones para ' + evt.title}>
+                                                    ⋯
+                                                  </summary>
+                                                  <div className="tt-menu-pop" role="menu">
+                                                    <button
+                                                      type="button"
+                                                      role="menuitem"
+                                                      disabled={!pickedProjectId}
+                                                      title={
+                                                        !pickedProjectId
+                                                          ? 'Selecciona un proyecto del catálogo para crear la tarea'
+                                                          : undefined
+                                                      }
+                                                      onClick={() => void createTaskFromCalendarEvent(evt)}
+                                                    >
+                                                      <CalendarPlus className="w-3.5 h-3.5" />
+                                                      Crear tarea
+                                                    </button>
+                                                  </div>
+                                                </details>
+                                              )}
+                                            </div>
+
+                                            {hasNote && (
+                                              <div className="tt-ev-notes">
+                                                {evt.status === 'confirmed' && registeredEntry && !legacyRegistered && (
+                                                  <p className="tt-note tt-note-ok" data-testid="registered-detail">
+                                                    Registrado: {registeredEntry.hours} h en{' '}
+                                                    <span className="font-semibold">{registeredEntry.project}</span>
+                                                    {registeredEntry.task ? ' / ' + registeredEntry.task : ''}
+                                                  </p>
+                                                )}
+                                                {legacyRegistered && registeredEntry && (
+                                                  <p className="tt-note tt-note-prev" data-testid="legacy-detail">
+                                                    Vinculado a un registro anterior: {registeredEntry.hours} h en{' '}
+                                                    <span className="font-semibold">{registeredEntry.project}</span>
+                                                    {registeredEntry.task ? ' / ' + registeredEntry.task : ''}. No se creó una entrada nueva.
+                                                  </p>
+                                                )}
+                                                {evt.status === 'possible' && evt.possiblePrevious && (
+                                                  <div className="tt-note tt-note-pos" data-testid="possible-previous">
+                                                    <p>
+                                                      Posible registro previo: {evt.possiblePrevious.hours} h en{' '}
+                                                      <span className="font-semibold">{evt.possiblePrevious.project}</span>
+                                                      {evt.possiblePrevious.task ? ' / ' + evt.possiblePrevious.task : ''}
+                                                      {' · '}
+                                                      {evt.possiblePrevious.startTime} - {evt.possiblePrevious.endTime}
+                                                      {evt.possiblePrevious.note ? ' · ' + evt.possiblePrevious.note : ''}
+                                                      . El proyecto y la duración no coinciden del todo. ¿Esa entrada corresponde a este evento?
+                                                    </p>
+                                                  </div>
+                                                )}
+                                                {evt.overlap && evt.status !== 'confirmed' && evt.status !== 'discarded' && (
+                                                  <p className="tt-note tt-note-warn" data-testid="overlap-detail">
+                                                    <span>
+                                                      Choca con otra entrada: <span className="font-semibold">{evt.overlap.project}</span>
+                                                      {evt.overlap.task ? ' / ' + evt.overlap.task : ''} · {evt.overlap.startTime} - {evt.overlap.endTime}
+                                                      {evt.overlap.note ? ' · ' + evt.overlap.note : ''}.
+                                                    </span>
+                                                    <button
+                                                      type="button"
+                                                      onClick={() => {
+                                                        const entry = entries.find((e) => e.id === evt.overlap?.entryId);
+                                                        if (entry) openEditEntryModal(entry);
+                                                        else showToast('info', 'La entrada está en el Historial de Horas.');
+                                                      }}
+                                                      className="tt-note-link"
+                                                    >
+                                                      Ver entrada
+                                                    </button>
+                                                  </p>
+                                                )}
+                                                {evt.status === 'locked' && (
+                                                  <p className="tt-note tt-note-lock">
+                                                    <span>Período cerrado: este evento ya no se puede registrar sin apertura del Admin.</span>
+                                                    <button
+                                                      type="button"
+                                                      onClick={() => setUnlockDialog({ date: evt.date })}
+                                                      className="tt-note-link"
+                                                    >
+                                                      Pedir apertura al Admin
+                                                    </button>
+                                                  </p>
+                                                )}
                                               </div>
-                                            )}
-                                            {editable && !pickedProjectId && (
-                                              <p className="text-[11px] text-slate-400">
-                                                Sin proyecto sugerido. Busca y elige el proyecto real del catálogo para confirmar o crear la tarea.
-                                              </p>
                                             )}
                                           </div>
                                         );
                                       })}
-                                    </section>
+                                    </div>
                                   );
                                 })}
-                              </div>
+                                </div>
+                              </section>
                             );
                           })}
                         </div>

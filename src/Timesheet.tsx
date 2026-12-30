@@ -83,6 +83,8 @@ export function Timesheet({
     return today >= monday && today <= shiftDate(monday, 6) ? today : monday;
   });
   const focusAfterEdit = useRef<{ row: string; date: string } | null>(null);
+  const moveAfterSave = useRef<'down' | 'next' | null>(null);
+  const skipBlurSave = useRef(false);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -205,7 +207,22 @@ export function Timesheet({
       }
       // Keep the row visible in this week after saving.
       setAdded((prev) => (prev.some((r) => r.key === row.key) ? prev : [...prev, row]));
-      focusAfterEdit.current = { row: row.key, date };
+      const move = moveAfterSave.current;
+      moveAfterSave.current = null;
+      let target = { row: row.key, date };
+      if (move) {
+        const rowIndex = rows.findIndex((r) => r.key === row.key);
+        const dayIndex = current.days.findIndex((d) => d.date === date);
+        if (move === 'down') {
+          const next = rows[Math.min(rows.length - 1, rowIndex + 1)];
+          if (next) target = { row: next.key, date };
+        } else {
+          const nextDay = current.days[dayIndex + 1];
+          if (nextDay) target = { row: row.key, date: nextDay.date };
+          else if (rows[rowIndex + 1]) target = { row: rows[rowIndex + 1].key, date: current.days[0].date };
+        }
+      }
+      focusAfterEdit.current = target;
       setEditing(null);
       await Promise.all([load(), onChanged().catch(() => undefined)]);
     } catch (err) {
@@ -391,7 +408,7 @@ export function Timesheet({
                           <div className="text-xs font-semibold text-slate-800 truncate">{taskName(row.taskId)}</div>
                         </div>
                         {isEditing && cell.length <= 1 ? (
-                          <form onSubmit={(e) => void save(e, row, d.date)} className="flex items-center gap-1">
+                          <form onSubmit={(e) => void save(e, row, d.date)} className="tt-cell-edit">
                             <input
                               autoFocus
                               inputMode="decimal"
@@ -399,10 +416,21 @@ export function Timesheet({
                               value={value}
                               disabled={saving}
                               onChange={(e) => setValue(e.target.value)}
-                              onKeyDown={(e) => { if (e.key === 'Escape' && !saving) closeEditor(row.key, d.date); }}
-                              className="w-16 border border-emerald-500 rounded px-1 py-1 text-center font-mono text-xs"
+                              onKeyDown={(e) => {
+                                if (e.key === 'Escape' && !saving) {
+                                  skipBlurSave.current = true;
+                                  closeEditor(row.key, d.date);
+                                }
+                              }}
+                              onBlur={(e) => {
+                                if (skipBlurSave.current) {
+                                  skipBlurSave.current = false;
+                                  return;
+                                }
+                                if (!saving && e.currentTarget.form) e.currentTarget.form.requestSubmit();
+                              }}
+                              className="tt-cell-input num w-16"
                             />
-                            <button type="submit" disabled={saving} className="rounded bg-emerald-600 text-white px-2 py-1 text-[10px]">Guardar</button>
                           </form>
                         ) : (
                           <button
@@ -434,10 +462,11 @@ export function Timesheet({
                       data-testid={'timesheet-day-' + d.date}
                       className={
                         'px-1.5 py-2 text-center align-top min-w-[84px] border-l border-slate-200 ' +
-                        (d.absences.length ? 'bg-sky-50' : d.weekend ? 'bg-slate-100' : '')
+                        (d.date === today ? 'tt-col-today ' : '') +
+                        (d.absences.length || d.weekend ? 'tt-col-off' : '')
                       }
                     >
-                      <div className={d.date === today ? 'text-emerald-700 font-bold' : 'font-semibold'}>
+                      <div className={d.date === today ? 'tt-today-label font-bold' : 'font-semibold'}>
                         {dayNames[i]} {d.date.slice(8, 10)}/{d.date.slice(5, 7)}
                         {d.locked && <Lock className="inline w-3 h-3 ml-1 text-slate-400" aria-label="Bloqueado" />}
                       </div>
@@ -479,8 +508,10 @@ export function Timesheet({
                           <td
                             key={d.date}
                             className={
-                              'border-l border-slate-100 p-1 text-center align-top ' +
-                              (d.absences.length ? 'bg-sky-50/50' : d.weekend ? 'bg-slate-50' : '')
+                              'tt-td border-l border-slate-100 p-0 text-center align-middle ' +
+                              (d.date === today ? 'tt-col-today ' : '') +
+                              (d.locked ? 'tt-col-locked ' : '') +
+                              (d.absences.length || d.weekend ? 'tt-col-off' : '')
                             }
                           >
                             {isEditing ? (
@@ -501,7 +532,7 @@ export function Timesheet({
                                   </button>
                                 </div>
                               ) : (
-                                <form onSubmit={(e) => void save(e, row, d.date)} className="space-y-1">
+                                <form onSubmit={(e) => void save(e, row, d.date)} className="tt-cell-edit">
                                   <input
                                     autoFocus
                                     inputMode="decimal"
@@ -511,21 +542,28 @@ export function Timesheet({
                                     onChange={(e) => setValue(e.target.value)}
                                     onKeyDown={(e) => {
                                       if (e.key === 'Escape' && !saving) {
+                                        moveAfterSave.current = null;
+                                        skipBlurSave.current = true;
                                         closeEditor(row.key, d.date);
+                                      } else if (e.key === 'Enter') {
+                                        moveAfterSave.current = 'down';
+                                      } else if (e.key === 'Tab' && !e.shiftKey) {
+                                        e.preventDefault();
+                                        moveAfterSave.current = 'next';
+                                        e.currentTarget.form?.requestSubmit();
                                       }
                                     }}
-                                    className="w-full min-w-[60px] border border-emerald-500 rounded px-1 py-1 text-center font-mono"
+                                    onBlur={(e) => {
+                                      if (skipBlurSave.current) {
+                                        skipBlurSave.current = false;
+                                        return;
+                                      }
+                                      if (!saving && e.currentTarget.form) e.currentTarget.form.requestSubmit();
+                                    }}
+                                    className="tt-cell-input num"
                                   />
-                                  <div className="flex justify-center gap-1">
-                                    <button type="submit" disabled={saving} className="rounded bg-emerald-600 text-white px-1.5 py-0.5 text-[10px] cursor-pointer">
-                                      Guardar
-                                    </button>
-                                    <button type="button" disabled={saving} onClick={() => closeEditor(row.key, d.date)} className="rounded border border-slate-200 px-1.5 py-0.5 text-[10px] cursor-pointer">
-                                      Cancelar
-                                    </button>
-                                  </div>
                                   {cell[0] && (
-                                    <button type="button" onClick={() => openDetails(cell[0])} className="text-[10px] underline cursor-pointer">
+                                    <button type="button" onMouseDown={(e) => e.preventDefault()} onClick={() => openDetails(cell[0])} className="tt-cell-details">
                                       Editar detalles
                                     </button>
                                   )}
@@ -542,11 +580,13 @@ export function Timesheet({
                                 onKeyDown={(e) => onCellKey(e, rowIndex, dayIndex, row, d.date, d.locked)}
                                 title={cell.map((e) => e.startTime + '–' + e.endTime).join(', ')}
                                 className={
-                                  'w-full min-h-8 rounded px-1 py-1 font-mono tabular-nums ' +
-                                  (d.locked ? 'text-slate-400 cursor-not-allowed' : 'hover:bg-emerald-50 cursor-pointer')
+                                  'tt-cell num ' +
+                                  (d.locked ? 'tt-cell-locked' : '') +
+                                  (cell.length > 1 ? ' tt-cell-multi' : '')
                                 }
                               >
-                                {hours > 0 ? fmt(hours) : <span className="text-slate-300">–</span>}
+                                {hours > 0 ? fmt(hours) : <span className="tt-cell-empty">–</span>}
+                                {cell.length > 1 && <span className="tt-cell-dot" aria-label="Varios registros" title="Varios registros" />}
                               </button>
                             )}
                           </td>
@@ -570,7 +610,9 @@ export function Timesheet({
                       <td key={d.date} data-testid={'timesheet-total-' + d.date} className="border-l border-slate-200 px-1 py-2 text-center">
                         <div className="font-mono font-bold">{fmt(hours)} h</div>
                         {isGap ? (
-                          <div className="text-[10px] text-amber-700">Faltan {fmt(gap)} h</div>
+                          <div className="text-[11px] text-text-muted">Faltan {fmt(gap)} h</div>
+                        ) : hours - d.expectedHours > 0.01 && d.expectedHours > 0 ? (
+                          <div className="text-[11px] font-semibold tt-over">+{fmt(hours - d.expectedHours)} h</div>
                         ) : d.absences.length && !d.weekend ? (
                           <div className="text-[10px] text-sky-700">Día no laborable</div>
                         ) : null}
@@ -582,6 +624,17 @@ export function Timesheet({
               </tfoot>
             </table>
           </div>
+
+          <ul className="tt-legend" aria-label="Leyenda de la hoja de horas">
+            <li><span className="tt-sw" /> Normal</li>
+            <li><span className="tt-sw tt-sw-hover" /> Hover</li>
+            <li><span className="tt-sw tt-sw-focus" /> Foco</li>
+            <li><span className="tt-sw tt-sw-focus" /> Editando</li>
+            <li><span className="tt-sw tt-sw-off" /> Fin de semana / festivo</li>
+            <li><span className="tt-sw tt-sw-locked" /> Bloqueado</li>
+            <li><span className="tt-sw tt-sw-multi" /> Varios registros</li>
+            <li><span className="tt-sw tt-sw-today" /> Hoy</li>
+          </ul>
 
           {adding ? (
             <form
