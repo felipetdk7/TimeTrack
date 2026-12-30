@@ -177,9 +177,9 @@ try {
   let manualId = '';
 
   await test('0008 adds an empty table and preserves existing data', async () => {
-    const before = await sql('SELECT * FROM time_entries');
+    const before = (await sql('SELECT * FROM time_entries')).map(({ confirm_batch_id, ...rest }) => rest);
     for (const f of files.filter((x) => x >= '0008')) await apply(f);
-    assert.deepEqual(await sql('SELECT * FROM time_entries'), before);
+    assert.deepEqual((await sql('SELECT * FROM time_entries')).map(({ confirm_batch_id, ...rest }) => rest), before);
     assert.equal((await sql('SELECT COUNT(*) AS n FROM period_unlock_requests'))[0].n, 0);
     assert.equal((await api(a, 'GET', '/api/bootstrap')).json.settings.lockDays, 5);
   });

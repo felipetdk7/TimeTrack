@@ -54,7 +54,7 @@ export interface CalendarEvent {
   matchedTaskId?: string;
   matchSource?: 'history' | 'exact' | 'suggested' | 'admin_rule' | 'user_rule';
   confidence?: 'high' | 'medium' | 'low' | null;
-  status: 'pending' | 'confirmed' | 'discarded' | 'locked' | 'unmatched';
+  status: 'pending' | 'confirmed' | 'discarded' | 'locked' | 'unmatched' | 'possible';
   durationMinutes?: number;
   registered?: {
     entryId: string;
@@ -63,8 +63,34 @@ export interface CalendarEvent {
     project: string;
     taskId: string;
     task: string;
+    matchedLegacy?: boolean;
   } | null;
+  possiblePrevious?: CalendarEntryRef | null;
+  overlap?: CalendarOverlapRef | null;
 }
+
+export type CalendarEntryRef = {
+  entryId: string;
+  hours: number;
+  projectId: string;
+  project: string;
+  taskId: string;
+  task: string;
+  date: string;
+  startTime: string;
+  endTime: string;
+  note: string;
+};
+
+export type CalendarOverlapRef = {
+  entryId: string;
+  project: string;
+  task: string;
+  date: string;
+  startTime: string;
+  endTime: string;
+  note: string;
+};
 
 export type CalendarConfirmBatchResult = {
   dryRun: boolean;
@@ -81,11 +107,31 @@ export type CalendarConfirmBatchResult = {
   };
   results: Array<{
     eventId: string;
+    title?: string;
     result: 'registered' | 'would_register' | 'already_registered' | 'skipped';
     reason?: string;
     error?: string;
+    entryId?: string;
+    project?: string;
+    task?: string;
+    date?: string;
+    startTime?: string;
+    endTime?: string;
+    hours?: number;
+    confidence?: 'high' | 'medium' | 'low' | null;
+    possiblePrevious?: CalendarEntryRef;
+    overlapWith?: CalendarOverlapRef | null;
   }>;
+  batchId?: string | null;
+  undoWindowHours?: number;
 }
+
+export type CalendarBatchEvent = {
+  eventId: string;
+  projectId?: string;
+  taskId?: string;
+  allowLowConfidence?: boolean;
+};
 
 export interface SystemSettings {
   lockDays: number;
@@ -180,6 +226,7 @@ function calendarStatus(
   if ((evt.status as string) === 'registered' || logged.has(evt.id)) return 'confirmed';
   if (discarded.has(evt.id) || evt.status === 'discarded') return 'discarded';
   if (evt.status === 'locked') return 'locked';
+  if (evt.status === 'possible') return 'possible';
   if (evt.status === 'unmatched') return 'unmatched';
   return 'pending';
 }
@@ -689,28 +736,35 @@ export const useTimeTrackStore = () => {
     }
   };
 
+  const refreshCalendarState = async (generation: number) => {
+    try {
+      const state = await api.calendarState();
+      if (generation === calendarGeneration.current) {
+        setCalendarEvents(
+          state.events.map((evt) => ({
+            ...evt,
+            status: calendarStatus(evt, new Set<string>(), new Set(state.discardedIds || [])),
+          }))
+        );
+        setDiscardedCalIds(state.discardedIds || []);
+        setCalendarRegisteredCount(state.registeredCount || 0);
+      }
+    } catch {
+      // The list refreshes on the next load.
+    }
+  };
+
   const confirmCalendarBatch = async (
-    events: Array<{ eventId: string; projectId?: string; taskId?: string }>
+    events: CalendarBatchEvent[],
+    options: { dryRun?: boolean; label?: string } = {}
   ): Promise<{ success: boolean; error?: string; result?: CalendarConfirmBatchResult }> => {
     const generation = calendarGeneration.current;
     try {
-      const result = await api.confirmCalendarBatch(events);
+      const result = await api.confirmCalendarBatch(events, options);
       if (generation !== calendarGeneration.current) return { success: false };
-      await refreshFromServer().catch(() => undefined);
-      try {
-        const state = await api.calendarState();
-        if (generation === calendarGeneration.current) {
-          setCalendarEvents(
-            state.events.map((evt) => ({
-              ...evt,
-              status: calendarStatus(evt, new Set<string>(), new Set(state.discardedIds || [])),
-            }))
-          );
-          setDiscardedCalIds(state.discardedIds || []);
-          setCalendarRegisteredCount(state.registeredCount || 0);
-        }
-      } catch {
-        // The entries were saved; the list refreshes on the next load.
+      if (!options.dryRun) {
+        await refreshFromServer().catch(() => undefined);
+        await refreshCalendarState(generation);
       }
       return { success: true, result };
     } catch (e) {
@@ -718,6 +772,36 @@ export const useTimeTrackStore = () => {
         success: false,
         error: e instanceof ApiError ? e.message : 'No se pudieron confirmar los eventos.',
       };
+    }
+  };
+
+  const undoCalendarBatch = async (
+    batchId: string
+  ): Promise<{ success: boolean; error?: string; removed?: number; locked?: number }> => {
+    const generation = calendarGeneration.current;
+    try {
+      const res = await api.undoCalendarBatch(batchId);
+      await refreshFromServer().catch(() => undefined);
+      await refreshCalendarState(generation);
+      return { success: true, removed: res.removed, locked: res.locked };
+    } catch (e) {
+      return { success: false, error: e instanceof ApiError ? e.message : 'No se pudo deshacer el lote.' };
+    }
+  };
+
+  const decideLegacyMatch = async (
+    eventId: string,
+    decision: 'link' | 'register',
+    entryId?: string
+  ): Promise<{ success: boolean; error?: string }> => {
+    const generation = calendarGeneration.current;
+    try {
+      await api.decideLegacyMatch(eventId, decision, entryId);
+      await refreshFromServer().catch(() => undefined);
+      await refreshCalendarState(generation);
+      return { success: true };
+    } catch (e) {
+      return { success: false, error: e instanceof ApiError ? e.message : 'No se pudo guardar la decisión.' };
     }
   };
 
@@ -1062,6 +1146,8 @@ export const useTimeTrackStore = () => {
     restoreCalendarSuggestion,
     restoreAllCalendarSuggestions,
     confirmCalendarBatch,
+    undoCalendarBatch,
+    decideLegacyMatch,
     addTask,
     updateTask,
     changeTaskStatus,

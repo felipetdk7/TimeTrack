@@ -190,7 +190,8 @@ try {
   const expected: Record<string, string> = {
     'e-exact': exact,
     'e-overlap': overlap,
-    'e-near': near,
+    // e-near starts 4 min apart but covers only 26 of the event's 60 min and the
+    // project is not suggested: under the Criterio rules it is only "possible".
     'e-title': title,
   };
 
@@ -206,10 +207,13 @@ try {
         assert.equal(row.registered.matchedLegacy, true, id);
       }
       assert.notEqual(list.find((e: any) => e.id === 'e-free').status, 'registered');
+      const nearRow = list.find((e: any) => e.id === 'e-near');
+      assert.equal(nearRow.status, 'possible');
+      assert.equal(nearRow.possiblePrevious.entryId, near);
       // An entry linked to another event does not mark a second event with the same title.
       assert.notEqual(list.find((e: any) => e.id === 'e-second').status, 'registered');
     }
-    assert.equal(web.json.registeredCount, 5);
+    assert.equal(web.json.registeredCount, 4);
     const mcp = await tool(a, 'timetrack_get_calendar_events', {});
     for (const [id, entryId] of Object.entries(expected)) {
       const row = mcp.events.find((e: any) => e.id === id);
@@ -242,7 +246,7 @@ try {
       });
       assert.equal(batch.status, 200, JSON.stringify(batch.json));
       assert.equal(batch.json.counts.registered, 0);
-      assert.equal(batch.json.counts.skippedAlreadyRegistered, 4);
+      assert.equal(batch.json.counts.skippedAlreadyRegistered, 3);
       for (const r of batch.json.results) {
         assert.equal(r.result, 'already_registered');
         assert.equal(r.reason, 'matched_legacy');

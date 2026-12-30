@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import { ChevronLeft, ChevronRight, Lock, Plus } from 'lucide-react';
 import { api, apiFetch } from './services/api';
 import type { Project, Task, TimeEntry, User } from './data/store';
@@ -77,6 +77,12 @@ export function Timesheet({
   const [value, setValue] = useState('');
   const [saving, setSaving] = useState(false);
   const [cellError, setCellError] = useState('');
+  const [mobileDay, setMobileDay] = useState(() => {
+    const today = bogotaToday();
+    const monday = mondayOfWeek(today);
+    return today >= monday && today <= shiftDate(monday, 6) ? today : monday;
+  });
+  const focusAfterEdit = useRef<{ row: string; date: string } | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -154,13 +160,13 @@ export function Timesheet({
     const dayEntries = current.entries.filter((x) => x.date === date);
     const cell = dayEntries.filter((x) => rowKey(x.projectId, x.taskId) === row.key);
     if (cell.length === 0 && minutes === 0) {
-      setEditing(null);
+      closeEditor(row.key, date);
       return;
     }
     if (cell.length > 1) return;
     const existing = cell[0];
     if (existing && minutes === Math.round(sumHours(cell) * 60)) {
-      setEditing(null);
+      closeEditor(row.key, date);
       return;
     }
     if (existing && minutes === 0) {
@@ -199,6 +205,7 @@ export function Timesheet({
       }
       // Keep the row visible in this week after saving.
       setAdded((prev) => (prev.some((r) => r.key === row.key) ? prev : [...prev, row]));
+      focusAfterEdit.current = { row: row.key, date };
       setEditing(null);
       await Promise.all([load(), onChanged().catch(() => undefined)]);
     } catch (err) {
@@ -215,6 +222,45 @@ export function Timesheet({
       ...entry,
       source: entry.source as TimeEntry['source'],
     });
+  }
+
+  function focusCell(row: string, date: string) {
+    const el = document.querySelector<HTMLButtonElement>(
+      '[data-cell-row="' + CSS.escape(row) + '"][data-cell-date="' + date + '"]'
+    );
+    el?.focus();
+  }
+
+  useEffect(() => {
+    if (editing || !focusAfterEdit.current) return;
+    const target = focusAfterEdit.current;
+    focusAfterEdit.current = null;
+    focusCell(target.row, target.date);
+  }, [editing, data]);
+
+  function closeEditor(row: string, date: string) {
+    focusAfterEdit.current = { row, date };
+    setEditing(null);
+    setCellError('');
+  }
+
+  function onCellKey(e: KeyboardEvent<HTMLButtonElement>, rowIndex: number, dayIndex: number, row: Row, date: string, locked: boolean) {
+    const rowCount = rows.length;
+    const move = (r: number, d: number) => {
+      const nextRow = rows[Math.max(0, Math.min(rowCount - 1, r))];
+      const nextDay = current?.days[Math.max(0, Math.min(6, d))];
+      if (nextRow && nextDay) focusCell(nextRow.key, nextDay.date);
+    };
+    if (e.key === 'ArrowRight') { e.preventDefault(); move(rowIndex, dayIndex + 1); }
+    else if (e.key === 'ArrowLeft') { e.preventDefault(); move(rowIndex, dayIndex - 1); }
+    else if (e.key === 'ArrowDown') { e.preventDefault(); move(rowIndex + 1, dayIndex); }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); move(rowIndex - 1, dayIndex); }
+    else if (e.key === 'Enter') { e.preventDefault(); if (!locked) beginEdit(row, date); }
+    else if (!locked && /^[0-9]$/.test(e.key)) {
+      e.preventDefault();
+      beginEdit(row, date);
+      setValue(e.key);
+    }
   }
 
   // Reload when the detailed editor closes.
@@ -303,7 +349,80 @@ export function Timesheet({
 
           {cellError && <p role="alert" className="text-xs text-rose-700">{cellError}</p>}
 
-          <div className="bg-white border border-slate-200 rounded-xl overflow-x-auto">
+          <div className="md:hidden space-y-2" data-testid="timesheet-mobile">
+            <div className="flex gap-1 overflow-x-auto pb-1" role="tablist" aria-label="Día de la hoja de horas">
+              {current.days.map((d, i) => (
+                <button
+                  key={d.date}
+                  type="button"
+                  role="tab"
+                  aria-selected={mobileDay === d.date}
+                  onClick={() => setMobileDay(d.date)}
+                  className={
+                    'shrink-0 rounded-lg border px-2 py-1 text-xs cursor-pointer ' +
+                    (mobileDay === d.date ? 'bg-emerald-600 text-white border-emerald-600' : 'bg-white border-slate-200 text-slate-700')
+                  }
+                >
+                  {dayNames[i]} {d.date.slice(8, 10)}
+                </button>
+              ))}
+            </div>
+            {(() => {
+              const d = current.days.find((x) => x.date === mobileDay) || current.days[0];
+              return (
+                <div className="bg-white border border-slate-200 rounded-xl divide-y divide-slate-100">
+                  <div className="px-3 py-2 text-xs text-slate-600">
+                    {formatDay(d.date)} · {fmt(d.expectedHours)} h esperadas
+                    {d.absences.map((a) => (
+                      <div key={a.kind + a.label} className="text-sky-800">
+                        {a.kind === 'holiday' ? 'Festivo: ' + a.label : 'Fuera de la oficina: ' + a.label}
+                      </div>
+                    ))}
+                  </div>
+                  {rows.length === 0 && <p className="px-3 py-4 text-xs text-slate-500">No hay horas registradas en esta semana.</p>}
+                  {rows.map((row) => {
+                    const cell = current.entries.filter((e) => rowKey(e.projectId, e.taskId) === row.key && e.date === d.date);
+                    const hours = sumHours(cell);
+                    const isEditing = editing?.row === row.key && editing.date === d.date;
+                    return (
+                      <div key={row.key} className="px-3 py-2 flex items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="text-[11px] text-slate-500 truncate">{projectName(row.projectId)}</div>
+                          <div className="text-xs font-semibold text-slate-800 truncate">{taskName(row.taskId)}</div>
+                        </div>
+                        {isEditing && cell.length <= 1 ? (
+                          <form onSubmit={(e) => void save(e, row, d.date)} className="flex items-center gap-1">
+                            <input
+                              autoFocus
+                              inputMode="decimal"
+                              aria-label={'Horas de ' + taskName(row.taskId)}
+                              value={value}
+                              disabled={saving}
+                              onChange={(e) => setValue(e.target.value)}
+                              onKeyDown={(e) => { if (e.key === 'Escape' && !saving) closeEditor(row.key, d.date); }}
+                              className="w-16 border border-emerald-500 rounded px-1 py-1 text-center font-mono text-xs"
+                            />
+                            <button type="submit" disabled={saving} className="rounded bg-emerald-600 text-white px-2 py-1 text-[10px]">Guardar</button>
+                          </form>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={d.locked || cell.length > 1}
+                            onClick={() => (cell.length > 1 ? undefined : beginEdit(row, d.date))}
+                            className="min-w-14 rounded border border-slate-200 px-2 py-1 font-mono text-xs"
+                          >
+                            {hours > 0 ? fmt(hours) : '–'}
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              );
+            })()}
+          </div>
+
+          <div className="hidden md:block bg-white border border-slate-200 rounded-xl overflow-x-auto">
             <table className="w-full min-w-[900px] text-xs text-slate-700 border-collapse">
               <thead>
                 <tr className="bg-slate-50 border-b border-slate-200">
@@ -343,7 +462,7 @@ export function Timesheet({
                     </td>
                   </tr>
                 )}
-                {rows.map((row) => {
+                {rows.map((row, rowIndex) => {
                   const rowEntries = current.entries.filter((e) => rowKey(e.projectId, e.taskId) === row.key);
                   return (
                     <tr key={row.key} data-testid="timesheet-row">
@@ -351,7 +470,7 @@ export function Timesheet({
                         <div className="text-[11px] text-slate-500">{projectName(row.projectId)}</div>
                         <div className="font-semibold text-slate-800">{taskName(row.taskId)}</div>
                       </th>
-                      {current.days.map((d) => {
+                      {current.days.map((d, dayIndex) => {
                         const cell = rowEntries.filter((e) => e.date === d.date);
                         const hours = sumHours(cell);
                         const isEditing = editing?.row === row.key && editing.date === d.date;
@@ -392,8 +511,7 @@ export function Timesheet({
                                     onChange={(e) => setValue(e.target.value)}
                                     onKeyDown={(e) => {
                                       if (e.key === 'Escape' && !saving) {
-                                        setEditing(null);
-                                        setCellError('');
+                                        closeEditor(row.key, d.date);
                                       }
                                     }}
                                     className="w-full min-w-[60px] border border-emerald-500 rounded px-1 py-1 text-center font-mono"
@@ -402,7 +520,7 @@ export function Timesheet({
                                     <button type="submit" disabled={saving} className="rounded bg-emerald-600 text-white px-1.5 py-0.5 text-[10px] cursor-pointer">
                                       Guardar
                                     </button>
-                                    <button type="button" disabled={saving} onClick={() => { setEditing(null); setCellError(''); }} className="rounded border border-slate-200 px-1.5 py-0.5 text-[10px] cursor-pointer">
+                                    <button type="button" disabled={saving} onClick={() => closeEditor(row.key, d.date)} className="rounded border border-slate-200 px-1.5 py-0.5 text-[10px] cursor-pointer">
                                       Cancelar
                                     </button>
                                   </div>
@@ -416,9 +534,12 @@ export function Timesheet({
                             ) : (
                               <button
                                 type="button"
+                                data-cell-row={row.key}
+                                data-cell-date={d.date}
                                 aria-label={(d.locked ? 'Bloqueado: ' : 'Editar horas: ') + label}
-                                disabled={d.locked}
+                                aria-disabled={d.locked}
                                 onClick={() => beginEdit(row, d.date)}
+                                onKeyDown={(e) => onCellKey(e, rowIndex, dayIndex, row, d.date, d.locked)}
                                 title={cell.map((e) => e.startTime + '–' + e.endTime).join(', ')}
                                 className={
                                   'w-full min-h-8 rounded px-1 py-1 font-mono tabular-nums ' +

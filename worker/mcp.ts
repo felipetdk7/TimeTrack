@@ -2,7 +2,7 @@ import type { D1Database } from '@cloudflare/workers-types';
 import type { Env } from './env';
 import { loadActiveUnlocks, loadUserLock, mcpPeriodStatus } from './lib/unlocks';
 import { dateDiff, shiftDate } from '../src/data/periods';
-import { legacyEvent, loadLegacyEntries, matchLegacyEntries, type LegacyEvent, type LegacyMatch } from './lib/calendar-legacy';
+import { findPossibleLegacy, legacyEvent, loadLegacyEntries, matchLegacyEntries, type LegacyEvent, type LegacyMatch } from './lib/calendar-legacy';
 import { hashToken, randomId } from './lib/crypto';
 import { matchEventToCatalog, shouldSkipCalendarTitle } from './lib/calendar-parser';
 import { rememberEntryMatchStatements } from './lib/match-memory';
@@ -10,6 +10,11 @@ import { loadMatchInputs } from './lib/match-context';
 import {
   confirmCalendarEvents,
   loadRegisteredByEvent,
+  loadLegacyRegisterDecisions,
+  loadLegacyRegisterDecisionEntries,
+  withoutEntry,
+  loadPossibleByEvent,
+  suggestForEvents,
   loadSyncedEvents,
   validCalendarEventId,
   type ConfirmSelection,
@@ -338,7 +343,9 @@ async function calendarEvents(env: Env, user: TokenUser, args: Record<string, un
   }
   const catalog = await loadCatalog(env.DB);
   const { learned, context } = await loadMatchInputs(env.DB, user.id);
-  const registeredMap = await loadRegisteredByEvent(env.DB, user.id, events);
+  const { suggestions } = await suggestForEvents(env.DB, user.id, events);
+  const registeredMap = await loadRegisteredByEvent(env.DB, user.id, events, suggestions);
+  const possibleMap = await loadPossibleByEvent(env.DB, user.id, events, suggestions, registeredMap);
   const out = [];
   for (const evt of events) {
     if (shouldSkipCalendarTitle(evt.title)) continue;
@@ -368,6 +375,17 @@ async function calendarEvents(env: Env, user: TokenUser, args: Record<string, un
       date: bogotaDateFromIso(evt.startIso),
       startTime: bogotaTimeFromIso(evt.startIso),
       endTime: bogotaTimeFromIso(evt.endIso),
+      possible_previous: possibleMap.has(evt.id)
+        ? {
+            entry_id: possibleMap.get(evt.id)!.entryId,
+            hours: possibleMap.get(evt.id)!.hours,
+            project: possibleMap.get(evt.id)!.project,
+            task: possibleMap.get(evt.id)!.task,
+            date: possibleMap.get(evt.id)!.date,
+            start_time: possibleMap.get(evt.id)!.startTime,
+            end_time: possibleMap.get(evt.id)!.endTime,
+          }
+        : null,
       matchedProjectId: match.projectId || '',
       matchedTaskId: match.taskId || '',
       matchSource: match.matchSource || null,
@@ -546,7 +564,7 @@ async function confirmEvents(env: Env, user: TokenUser, args: Record<string, unk
     { id: user.id, isAdmin: user.role === 'admin' },
     selections,
     [...known.values()],
-    { dryRun: args.dry_run === true, unresolved }
+    { dryRun: args.dry_run === true, unresolved, skipLowConfidence: rangeOnly }
   );
   return {
     dry_run: result.dryRun,
@@ -727,8 +745,32 @@ async function logTime(env: Env, user: TokenUser, args: Record<string, unknown>)
     };
     const others = synced.events.filter((e) => e.id !== calendarEventId).map(legacyEvent);
     let found: LegacyMatch | undefined;
-    if (stored) found = matchLegacyEntries([legacyEvent(stored), ...others], entries).get(calendarEventId);
-    if (!found) found = matchLegacyEntries([requested, ...others], entries).get(calendarEventId);
+    const { suggestions } = await suggestForEvents(env.DB, user.id, stored ? [stored] : []);
+    if (!stored) {
+      const synthetic = { id: calendarEventId, title: requested.title, startIso: '', endIso: '', allDay: false };
+      const computed = await suggestForEvents(env.DB, user.id, [synthetic]);
+      const sug = computed.suggestions.get(calendarEventId);
+      if (sug) suggestions.set(calendarEventId, sug);
+    }
+    if (stored) found = matchLegacyEntries([legacyEvent(stored), ...others], entries, suggestions).get(calendarEventId);
+    if (!found) found = matchLegacyEntries([requested, ...others], entries, suggestions).get(calendarEventId);
+    if (!found && !(await loadLegacyRegisterDecisions(env.DB, user.id)).has(calendarEventId)) {
+      const possible = findPossibleLegacy(
+        [...(stored ? [legacyEvent(stored)] : []), requested, ...others],
+        entries,
+        suggestions
+      );
+      const candidate = possible.get(calendarEventId);
+      if (candidate) {
+        return {
+          possible_previous: true,
+          calendar_event_id: calendarEventId,
+          error: 'Posible registro previo: ' + Math.round(((candidate.entry.duration_seconds || 0) / 3600) * 100) / 100 + ' h en ' + candidate.entry.project_name + (candidate.entry.task_name ? ' / ' + candidate.entry.task_name : '') + '. Revisa el evento en la aplicación web y elige "Sí, es este" o "No, registrar igual".',
+          entry_id: candidate.entry.id,
+          ...(dryRun ? { dry_run: true, canWrite: false } : {}),
+        };
+      }
+    }
     if (found) {
       const dup = await env.DB.prepare('SELECT * FROM time_entries WHERE id = ? AND user_id = ?')
         .bind(found.entry.id, user.id)
@@ -764,7 +806,11 @@ async function logTime(env: Env, user: TokenUser, args: Record<string, unknown>)
       startTime: bogotaTimeFromIso(row.started_at),
       endTime: bogotaTimeFromIso(row.ended_at),
     })) || [];
-  const overlap = hasOverlap(slices, user.id, date, start, end);
+  const dismissedEntry =
+    typeof calendarEventId === 'string' && calendarEventId
+      ? (await loadLegacyRegisterDecisionEntries(env.DB, user.id)).get(calendarEventId)
+      : undefined;
+  const overlap = hasOverlap(withoutEntry(slices, dismissedEntry), user.id, date, start, end);
   if (overlap && !dryRun) {
     return { error: 'Cruce de horario con otra entrada.' };
   }

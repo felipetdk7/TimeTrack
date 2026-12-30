@@ -43,6 +43,8 @@ import {
   getBogotaDateString,
   getBogotaWeekDates,
   CalendarEvent,
+  CalendarBatchEvent,
+  CalendarConfirmBatchResult,
 } from './data/store';
 import { api } from './services/api';
 import { extractSpreadsheetId } from './services/googleWorkspace';
@@ -257,6 +259,8 @@ export default function App() {
     restoreCalendarSuggestion,
     restoreAllCalendarSuggestions,
     confirmCalendarBatch,
+    undoCalendarBatch,
+    decideLegacyMatch,
     addTask,
     updateTask,
     changeTaskStatus,
@@ -361,6 +365,14 @@ export default function App() {
   const [showDiscardedCalendar, setShowDiscardedCalendar] = useState(false);
   const [calendarBatchBusy, setCalendarBatchBusy] = useState(false);
   const [calendarBatchSummary, setCalendarBatchSummary] = useState('');
+  const [batchPreview, setBatchPreview] = useState<{
+    label: string;
+    scope: string;
+    payload: CalendarBatchEvent[];
+    result: CalendarConfirmBatchResult;
+  } | null>(null);
+  const [batchUndo, setBatchUndo] = useState<{ batchId: string; count: number } | null>(null);
+  const [includeLowConfidence, setIncludeLowConfidence] = useState<Record<string, boolean>>({});
   const [calendarNotice, setCalendarNotice] = useState<{
     type: 'error' | 'success' | 'info';
     text: string;
@@ -1150,32 +1162,84 @@ export default function App() {
     }
   };
 
-  const runCalendarBatch = async (scope: CalendarEvent[], label: string) => {
-    // Send every event in scope; the server registers pending ones and reports the rest as skipped.
-    const payload = scope
-      .map((evt) => {
-        const pick = calendarPicks[evt.id];
-        const projectId = pick?.projectId ?? evt.matchedProjectId ?? '';
-        const taskId =
-          pick?.taskId ?? (projectId === evt.matchedProjectId ? evt.matchedTaskId || '' : '');
-        return { eventId: evt.id, projectId, taskId };
-      });
-    if (!scope.some((evt) => evt.status === 'pending' || evt.status === 'unmatched')) {
+  const batchPayload = (scope: CalendarEvent[], allow: Record<string, boolean> = includeLowConfidence): CalendarBatchEvent[] =>
+    scope.map((evt) => {
+      const pick = calendarPicks[evt.id];
+      const projectId = pick?.projectId ?? evt.matchedProjectId ?? '';
+      const taskId =
+        pick?.taskId ?? (projectId === evt.matchedProjectId ? evt.matchedTaskId || '' : '');
+      return { eventId: evt.id, projectId, taskId, ...(allow[evt.id] ? { allowLowConfidence: true } : {}) };
+    });
+
+  const runCalendarBatch = async (scope: CalendarEvent[], label: string, scopeText = '') => {
+    // Preview first with the server dry run; nothing is written until the user confirms.
+    if (!scope.some((evt) => evt.status === 'pending' || evt.status === 'unmatched' || evt.status === 'possible')) {
       setCalendarBatchSummary(label + ': no hay eventos pendientes.');
       return;
     }
+    setIncludeLowConfidence({});
+    const payload = batchPayload(scope, {});
     setCalendarBatchBusy(true);
     try {
-      const res = await confirmCalendarBatch(payload);
+      const res = await confirmCalendarBatch(payload, { dryRun: true, label });
+      if (!res.success || !res.result) {
+        showToast('error', res.error || 'No se pudo preparar la vista previa.');
+        return;
+      }
+      setBatchPreview({ label, scope: scopeText, payload, result: res.result });
+    } finally {
+      setCalendarBatchBusy(false);
+    }
+  };
+
+  const refreshBatchPreview = async (allow: Record<string, boolean>) => {
+    if (!batchPreview) return;
+    const ids = new Set(batchPreview.payload.map((e) => e.eventId));
+    const scope = calendarEvents.filter((e) => ids.has(e.id));
+    const payload = batchPayload(scope, allow);
+    setCalendarBatchBusy(true);
+    try {
+      const res = await confirmCalendarBatch(payload, { dryRun: true, label: batchPreview.label });
+      if (!res.success || !res.result) {
+        showToast('error', res.error || 'No se pudo actualizar la vista previa.');
+        return;
+      }
+      setBatchPreview({ ...batchPreview, payload, result: res.result });
+    } finally {
+      setCalendarBatchBusy(false);
+    }
+  };
+
+  const commitCalendarBatch = async () => {
+    if (!batchPreview) return;
+    setCalendarBatchBusy(true);
+    try {
+      const res = await confirmCalendarBatch(batchPreview.payload, { label: batchPreview.label });
       if (!res.success || !res.result) {
         showToast('error', res.error || 'No se pudieron confirmar los eventos.');
         return;
       }
-      setCalendarBatchSummary(label + ': ' + res.result.summary);
+      setCalendarBatchSummary(batchPreview.label + ': ' + res.result.summary);
       showToast('success', res.result.summary);
+      const count = res.result.results.filter((r) => r.result === 'registered').length;
+      setBatchUndo(res.result.batchId && count > 0 ? { batchId: res.result.batchId, count } : null);
+      setBatchPreview(null);
     } finally {
       setCalendarBatchBusy(false);
     }
+  };
+
+  const undoLastCalendarBatch = async () => {
+    if (!batchUndo) return;
+    const res = await undoCalendarBatch(batchUndo.batchId);
+    if (!res.success) {
+      showToast('error', res.error || 'No se pudo deshacer el lote.');
+      return;
+    }
+    setBatchUndo(null);
+    const locked = res.locked ? ' ' + res.locked + ' en período cerrado se conservaron.' : '';
+    setCalendarBatchSummary('Lote deshecho: se eliminaron ' + (res.removed || 0) + ' registros.' + locked);
+    showToast('success', 'Se deshizo el lote.');
   };
 
   const createTaskFromCalendarEvent = async (evt: CalendarEvent) => {
@@ -1397,6 +1461,7 @@ export default function App() {
   };
 
   const { days: myWeekDays, total: myWeekTotal, weekDates } = getMyWeekReport();
+  const weeklyGoal = settings.weeklyGoalHours ?? 43;
   const pendingSuggestionsCount = calendarEvents.filter(
     (e) => e.status === 'pending' && e.matchedProjectId && e.matchedTaskId
   ).length;
@@ -1990,9 +2055,9 @@ export default function App() {
                     </h3>
                   </div>
                   <div className="mt-4 pt-3 border-t border-slate-100 text-xs text-slate-500 flex justify-between">
-                    <span>Meta: 40h semanales</span>
+                    <span>Meta: {weeklyGoal}h semanales</span>
                     <span className="font-semibold text-emerald-700 font-mono tabular-nums">
-                      {Math.round((myWeekTotal / 2400) * 100)}%
+                      {Math.round((myWeekTotal / (weeklyGoal * 60)) * 100)}%
                     </span>
                   </div>
                 </div>
@@ -3119,9 +3184,20 @@ export default function App() {
                         if (!days.has(evt.date)) days.set(evt.date, []);
                         days.get(evt.date)!.push(evt);
                       }
-                      const weekKeys = [...weeks.keys()].sort((a, b) => b.localeCompare(a));
+                      const weekKeys = [...weeks.keys()].sort((a, b) => a.localeCompare(b));
                       const actionable = (evt: CalendarEvent) =>
-                        evt.status === 'pending' || evt.status === 'unmatched';
+                        evt.status === 'pending' || evt.status === 'unmatched' || evt.status === 'possible';
+                      const shortDate = (date: string) =>
+                        new Date(date + 'T12:00:00-05:00').toLocaleDateString('es-CO', {
+                          day: 'numeric',
+                          month: 'short',
+                          timeZone: 'America/Bogota',
+                        });
+                      const addDays = (date: string, n: number) => {
+                        const d = new Date(date + 'T12:00:00Z');
+                        d.setUTCDate(d.getUTCDate() + n);
+                        return d.toISOString().slice(0, 10);
+                      };
                       const formatDuration = (evt: CalendarEvent) => {
                         const mins =
                           evt.durationMinutes ??
@@ -3138,34 +3214,53 @@ export default function App() {
                       return (
                         <div className="space-y-5" data-testid="calendar-day-view">
                           <div className="flex flex-wrap items-center justify-between gap-2 bg-white border border-slate-200 rounded-xl px-4 py-3">
-                            <div className="text-xs text-slate-600">
+                            <div className="text-xs text-slate-600 space-y-1">
                               {calendarBatchSummary ? (
                                 <span data-testid="calendar-batch-summary" className="font-semibold text-slate-800">
                                   {calendarBatchSummary}
                                 </span>
                               ) : (
-                                'Confirma los eventos pendientes que ya tienen proyecto. Sin tarea se usa General.'
+                                <span>
+                                  Cada semana tiene su propio botón <strong>Confirmar semana</strong>, que solo incluye los eventos de esa semana.
+                                  Antes de guardar verás una vista previa. Sin tarea se usa General.
+                                </span>
+                              )}
+                              {batchUndo && (
+                                <div className="flex flex-wrap items-center gap-2" data-testid="calendar-batch-undo">
+                                  <span>Se registraron {batchUndo.count} {batchUndo.count === 1 ? 'evento' : 'eventos'} en el último lote.</span>
+                                  <button
+                                    type="button"
+                                    onClick={() => void undoLastCalendarBatch()}
+                                    className="border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 px-2.5 py-1 rounded-lg text-xs font-semibold cursor-pointer"
+                                  >
+                                    Deshacer
+                                  </button>
+                                </div>
                               )}
                             </div>
-                            <button
-                              type="button"
-                              data-testid="confirm-week"
-                              disabled={calendarBatchBusy || !visible.some(actionable)}
-                              onClick={() => void runCalendarBatch(visible, 'Semana')}
-                              className="bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed text-white px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer"
-                            >
-                              Confirmar semana
-                            </button>
                           </div>
 
                           {weekKeys.map((wk) => {
                             const days = weeks.get(wk)!;
-                            const dayKeys = [...days.keys()].sort((a, b) => b.localeCompare(a));
+                            const dayKeys = [...days.keys()].sort((a, b) => a.localeCompare(b));
+                            const weekEvents = [...days.values()].flat();
+                            const weekScope = 'Semana del ' + shortDate(wk) + ' al ' + shortDate(addDays(wk, 6));
                             return (
-                              <div key={wk} className="space-y-3">
-                                <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-400">
-                                  Semana del {dayLabel(wk)}
-                                </p>
+                              <div key={wk} className="space-y-3" data-testid="calendar-week" data-week={wk}>
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-400">
+                                    {weekScope} (lunes a domingo)
+                                  </p>
+                                  <button
+                                    type="button"
+                                    data-testid="confirm-week"
+                                    disabled={calendarBatchBusy || !weekEvents.some(actionable)}
+                                    onClick={() => void runCalendarBatch(weekEvents, weekScope, weekScope)}
+                                    className="bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed text-white px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer"
+                                  >
+                                    Confirmar semana
+                                  </button>
+                                </div>
                                 {dayKeys.map((day) => {
                                   const dayEvents = [...days.get(day)!].sort((a, b) =>
                                     a.startTime.localeCompare(b.startTime)
@@ -3183,7 +3278,7 @@ export default function App() {
                                           type="button"
                                           data-testid="confirm-day"
                                           disabled={calendarBatchBusy || !dayEvents.some(actionable)}
-                                          onClick={() => void runCalendarBatch(dayEvents, dayLabel(day))}
+                                          onClick={() => void runCalendarBatch(dayEvents, dayLabel(day), 'Solo ' + dayLabel(day))}
                                           className="border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 disabled:opacity-50 disabled:cursor-not-allowed text-emerald-700 px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer"
                                         >
                                           Confirmar día
@@ -3210,9 +3305,14 @@ export default function App() {
                                               task: tasks.find((t) => t.id === entry.taskId)?.name || '',
                                             };
                                           })();
+                                        const legacyRegistered = evt.status === 'confirmed' && Boolean(evt.registered?.matchedLegacy);
                                         const statusLabel =
                                           evt.status === 'confirmed'
-                                            ? 'Registrado'
+                                            ? legacyRegistered
+                                              ? 'Registrado (registro previo)'
+                                              : 'Registrado'
+                                            : evt.status === 'possible'
+                                              ? 'Posible registro previo'
                                             : evt.status === 'discarded'
                                               ? 'Descartado'
                                               : evt.status === 'locked'
@@ -3221,7 +3321,11 @@ export default function App() {
                                                   ? 'Sin coincidencia'
                                                   : 'Pendiente';
                                         const statusClass =
-                                          statusLabel === 'Registrado'
+                                          statusLabel === 'Posible registro previo'
+                                            ? 'bg-violet-50 text-violet-800 border-violet-200'
+                                            : statusLabel === 'Registrado (registro previo)'
+                                              ? 'bg-teal-50 text-teal-800 border-teal-300'
+                                              : statusLabel === 'Registrado'
                                             ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
                                             : statusLabel === 'Descartado'
                                               ? 'bg-slate-50 text-slate-500 border-slate-200'
@@ -3264,13 +3368,17 @@ export default function App() {
                                                 {statusLabel}
                                               </span>
                                               {editable && evt.confidence && evt.matchedProjectId && (
-                                                <span className="text-slate-400 whitespace-nowrap">
-                                                  confianza{' '}
-                                                  {evt.confidence === 'high'
-                                                    ? 'alta'
-                                                    : evt.confidence === 'medium'
-                                                      ? 'media'
-                                                      : 'baja'}
+                                                <span
+                                                  className={
+                                                    'whitespace-nowrap ' +
+                                                    (evt.confidence === 'low'
+                                                      ? 'font-semibold text-amber-800 bg-amber-50 border border-amber-200 rounded-full px-2 py-0.5'
+                                                      : evt.confidence === 'medium'
+                                                        ? 'text-slate-600'
+                                                        : 'text-slate-400')
+                                                  }
+                                                >
+                                                  {evt.confidence === 'low' ? 'Revisa: confianza baja' : 'confianza ' + (evt.confidence === 'high' ? 'alta' : 'media')}
                                                   {sourceLabel ? ' · ' + sourceLabel : ''}
                                                 </span>
                                               )}
@@ -3282,11 +3390,73 @@ export default function App() {
                                               </h5>
                                             </div>
 
-                                            {evt.status === 'confirmed' && registeredEntry && (
+                                            {evt.status === 'confirmed' && registeredEntry && !legacyRegistered && (
                                               <p className="text-xs text-emerald-800" data-testid="registered-detail">
                                                 Registrado: {registeredEntry.hours} h en{' '}
                                                 <span className="font-semibold">{registeredEntry.project}</span>
                                                 {registeredEntry.task ? ' / ' + registeredEntry.task : ''}
+                                              </p>
+                                            )}
+                                            {legacyRegistered && registeredEntry && (
+                                              <p className="text-xs text-teal-800" data-testid="legacy-detail">
+                                                Vinculado a un registro anterior: {registeredEntry.hours} h en{' '}
+                                                <span className="font-semibold">{registeredEntry.project}</span>
+                                                {registeredEntry.task ? ' / ' + registeredEntry.task : ''}. No se creó una entrada nueva.
+                                              </p>
+                                            )}
+                                            {evt.status === 'possible' && evt.possiblePrevious && (
+                                              <div className="rounded-lg border border-violet-200 bg-violet-50 px-3 py-2 text-xs text-violet-900 space-y-2" data-testid="possible-previous">
+                                                <p>
+                                                  Posible registro previo: {evt.possiblePrevious.hours} h en{' '}
+                                                  <span className="font-semibold">{evt.possiblePrevious.project}</span>
+                                                  {evt.possiblePrevious.task ? ' / ' + evt.possiblePrevious.task : ''}
+                                                  {' · '}
+                                                  {evt.possiblePrevious.startTime} - {evt.possiblePrevious.endTime}
+                                                  {evt.possiblePrevious.note ? ' · ' + evt.possiblePrevious.note : ''}
+                                                </p>
+                                                <p>El proyecto y la duración no coinciden del todo. ¿Esa entrada corresponde a este evento?</p>
+                                                <div className="flex flex-wrap gap-2">
+                                                  <button
+                                                    type="button"
+                                                    onClick={async () => {
+                                                      const res = await decideLegacyMatch(evt.id, 'link', evt.possiblePrevious?.entryId);
+                                                      if (res.success) showToast('success', 'La entrada quedó vinculada a este evento.');
+                                                      else if (res.error) showToast('error', res.error);
+                                                    }}
+                                                    className="bg-violet-700 hover:bg-violet-800 text-white px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer"
+                                                  >
+                                                    Sí, es este
+                                                  </button>
+                                                  <button
+                                                    type="button"
+                                                    onClick={async () => {
+                                                      const res = await decideLegacyMatch(evt.id, 'register', evt.possiblePrevious?.entryId);
+                                                      if (res.success) showToast('success', 'Puedes registrar este evento normalmente.');
+                                                      else if (res.error) showToast('error', res.error);
+                                                    }}
+                                                    className="bg-white border border-violet-300 text-violet-800 hover:bg-violet-100 px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer"
+                                                  >
+                                                    No, registrar igual
+                                                  </button>
+                                                </div>
+                                              </div>
+                                            )}
+                                            {evt.overlap && evt.status !== 'confirmed' && evt.status !== 'discarded' && (
+                                              <p className="text-xs text-orange-800 bg-orange-50 border border-orange-200 rounded-lg px-3 py-2" data-testid="overlap-detail">
+                                                Choca con otra entrada: <span className="font-semibold">{evt.overlap.project}</span>
+                                                {evt.overlap.task ? ' / ' + evt.overlap.task : ''} · {evt.overlap.startTime} - {evt.overlap.endTime}
+                                                {evt.overlap.note ? ' · ' + evt.overlap.note : ''}.{' '}
+                                                <button
+                                                  type="button"
+                                                  onClick={() => {
+                                                    const entry = entries.find((e) => e.id === evt.overlap?.entryId);
+                                                    if (entry) openEditEntryModal(entry);
+                                                    else showToast('info', 'La entrada está en el Historial de Horas.');
+                                                  }}
+                                                  className="underline font-semibold cursor-pointer"
+                                                >
+                                                  Ver entrada
+                                                </button>
                                               </p>
                                             )}
                                             {evt.status === 'locked' && (
@@ -3601,7 +3771,7 @@ export default function App() {
                             (sum, e) => sum + e.durationMinutes,
                             0
                           ) / 60;
-                        const percent = Math.min(100, (hrs / 40) * 100);
+                        const percent = Math.min(100, (hrs / weeklyGoal) * 100);
 
                         return (
                           <div key={user.id} className="space-y-1">
@@ -4175,6 +4345,138 @@ export default function App() {
       )}
 
       {/* CONFIRMATION DIALOG MODAL */}
+      {batchPreview && (
+        <div className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4" role="dialog" aria-modal="true" aria-labelledby="batch-preview-title">
+          <div className="bg-white rounded-xl shadow-xl max-w-2xl w-full max-h-[90vh] flex flex-col overflow-hidden border border-slate-200" data-testid="batch-preview">
+            <div className="bg-slate-900 text-white p-4 flex justify-between items-center shrink-0">
+              <span id="batch-preview-title" className="text-sm font-bold">Vista previa: {batchPreview.label}</span>
+              <button type="button" aria-label="Cerrar vista previa" onClick={() => setBatchPreview(null)}>
+                <X className="w-5 h-5 text-slate-400 hover:text-white" />
+              </button>
+            </div>
+            <div className="p-5 space-y-4 overflow-y-auto flex-1 text-xs">
+              {batchPreview.scope && (
+                <p className="text-slate-600" data-testid="batch-preview-scope">
+                  Alcance: {batchPreview.scope}. Solo se incluyen los eventos de ese período.
+                </p>
+              )}
+              {(() => {
+                const rows = batchPreview.result.results;
+                const will = rows.filter((r) => r.result === 'would_register');
+                const low = rows.filter((r) => r.reason === 'low_confidence');
+                const skipped = rows.filter((r) => r.result !== 'would_register' && r.reason !== 'low_confidence');
+                const hours = Math.round(will.reduce((n, r) => n + (r.hours || 0), 0) * 100) / 100;
+                const reasonText = (r: (typeof rows)[number]) => {
+                  if (r.result === 'already_registered') return r.reason === 'matched_legacy' ? 'Ya registrado (registro previo)' : 'Ya registrado';
+                  switch (r.reason) {
+                    case 'possible_previous':
+                      return 'Posible registro previo' + (r.possiblePrevious ? ': ' + r.possiblePrevious.hours + ' h en ' + r.possiblePrevious.project + (r.possiblePrevious.task ? ' / ' + r.possiblePrevious.task : '') : '') + '. Resuélvelo en la tarjeta.';
+                    case 'overlap':
+                      return 'Choca con otra entrada' + (r.overlapWith ? ': ' + r.overlapWith.project + (r.overlapWith.task ? ' / ' + r.overlapWith.task : '') + ' ' + r.overlapWith.startTime + '-' + r.overlapWith.endTime : '');
+                    case 'no_project': return 'Sin proyecto sugerido';
+                    case 'locked': return 'Período cerrado';
+                    case 'discarded': return 'Descartado';
+                    default: return r.error || 'Omitido';
+                  }
+                };
+                const conf = (c?: string | null) => (c === 'high' ? 'confianza alta' : c === 'medium' ? 'confianza media' : c === 'low' ? 'confianza baja' : 'proyecto elegido');
+                return (
+                  <>
+                    <p className="text-sm font-semibold text-slate-900" data-testid="batch-preview-count">
+                      Se registrarán {will.length} {will.length === 1 ? 'evento' : 'eventos'} ({hours} h)
+                    </p>
+                    {will.length > 0 && (
+                      <ul className="divide-y divide-slate-100 border border-slate-200 rounded-lg">
+                        {will.map((r) => (
+                          <li key={r.eventId} className="px-3 py-2" data-testid="batch-preview-register">
+                            <span className="font-semibold text-slate-800">{r.title}</span>
+                            <span className="text-slate-500"> · {r.date} {r.startTime}-{r.endTime}</span>
+                            <div className="text-slate-600">
+                              {r.project}{r.task ? ' / ' + r.task : ''} · {r.hours} h · {conf(r.confidence)}
+                            </div>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                    {low.length > 0 && (
+                      <div className="space-y-1" data-testid="batch-preview-low">
+                        <p className="font-semibold text-amber-800">Confianza baja: excluidos por defecto ({low.length})</p>
+                        <ul className="divide-y divide-amber-100 border border-amber-200 rounded-lg bg-amber-50/40">
+                          {low.map((r) => (
+                            <li key={r.eventId} className="px-3 py-2 flex items-start gap-2">
+                              <input
+                                type="checkbox"
+                                className="mt-0.5"
+                                aria-label={'Incluir ' + (r.title || 'evento')}
+                                checked={Boolean(includeLowConfidence[r.eventId])}
+                                onChange={(e) => {
+                                  const next = { ...includeLowConfidence, [r.eventId]: e.target.checked };
+                                  setIncludeLowConfidence(next);
+                                  void refreshBatchPreview(next);
+                                }}
+                              />
+                              <span>
+                                <span className="font-semibold text-slate-800">{r.title}</span>
+                                <span className="text-slate-600"> · sugerido {r.project}. Marca la casilla para incluirlo.</span>
+                              </span>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+                    {skipped.length > 0 && (
+                      <div className="space-y-1">
+                        <p className="font-semibold text-slate-700">Omitidos ({skipped.length})</p>
+                        <ul className="divide-y divide-slate-100 border border-slate-200 rounded-lg">
+                          {skipped.map((r) => (
+                            <li key={r.eventId} className="px-3 py-2" data-testid="batch-preview-skip">
+                              <span className="font-semibold text-slate-800">{r.title || r.eventId}</span>
+                              <span className="text-slate-500"> · {reasonText(r)}</span>
+                              {r.reason === 'overlap' && r.overlapWith && (
+                                <>
+                                  {' '}
+                                  <button
+                                    type="button"
+                                    className="underline font-semibold text-orange-800 cursor-pointer"
+                                    onClick={() => {
+                                      const entry = entries.find((e) => e.id === r.overlapWith?.entryId);
+                                      if (entry) {
+                                        setBatchPreview(null);
+                                        openEditEntryModal(entry);
+                                      }
+                                    }}
+                                  >
+                                    Ver entrada
+                                  </button>
+                                </>
+                              )}
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+                  </>
+                );
+              })()}
+            </div>
+            <div className="p-4 border-t border-slate-200 flex justify-end gap-2 shrink-0">
+              <button type="button" onClick={() => setBatchPreview(null)} className="border border-slate-300 px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer">
+                Cancelar
+              </button>
+              <button
+                type="button"
+                data-testid="batch-preview-confirm"
+                disabled={calendarBatchBusy || !batchPreview.result.results.some((r) => r.result === 'would_register')}
+                onClick={() => void commitCalendarBatch()}
+                className="bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer"
+              >
+                Registrar {batchPreview.result.results.filter((r) => r.result === 'would_register').length} {batchPreview.result.results.filter((r) => r.result === 'would_register').length === 1 ? 'evento' : 'eventos'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {confirmDialog && (
         <div className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4">
           <div className="bg-white rounded-xl shadow-xl max-w-md w-full overflow-hidden border border-slate-200">

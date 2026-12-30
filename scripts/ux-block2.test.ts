@@ -174,7 +174,7 @@ try {
     ana.id, new Date().toISOString()
   );
   const before = {
-    entries: await sql('SELECT * FROM time_entries ORDER BY id'),
+    entries: (await sql('SELECT * FROM time_entries ORDER BY id')).map(({ confirm_batch_id, ...rest }) => rest),
     rules: await sql('SELECT * FROM calendar_match_rules ORDER BY id'),
     tasks: await sql('SELECT id, project_id, name FROM tasks ORDER BY id'),
   };
@@ -183,7 +183,7 @@ try {
     for (const file of files.filter((f) => f >= '0007')) {
       await db.batch(splitSql(fs.readFileSync(path.join(root, 'migrations', file), 'utf8')).map((s) => db.prepare(s)));
     }
-    assert.deepEqual(await sql('SELECT * FROM time_entries ORDER BY id'), before.entries);
+    assert.deepEqual((await sql('SELECT * FROM time_entries ORDER BY id')).map(({ confirm_batch_id, ...rest }) => rest), before.entries);
     assert.deepEqual(await sql('SELECT * FROM calendar_match_rules ORDER BY id'), before.rules);
     assert.deepEqual(await sql('SELECT id, project_id, name FROM tasks ORDER BY id'), before.tasks);
     assert.equal((await sql('SELECT COUNT(*) AS n FROM calendar_admin_prefix_rules'))[0].n, 0);
@@ -367,9 +367,9 @@ try {
     assert.equal(byId['d1-d'].status, 'discarded');
     assert.equal(byId['old-a'].status, 'locked');
     assert.equal(web.json.registeredCount, 1);
-    // newest first
-    const dates = web.json.events.map((e: any) => e.date);
-    assert.deepEqual([...dates].sort((a, b) => b.localeCompare(a)), dates);
+    // chronological (Criterio P1)
+    const dates = web.json.events.map((e: any) => e.date + ' ' + e.startTime);
+    assert.deepEqual([...dates].sort((a, b) => a.localeCompare(b)), dates);
 
     const mcp = await tool(ana, 'timetrack_get_calendar_events', { days_back: 10, days_ahead: 0 });
     const reg = mcp.events.find((e: any) => e.calendar_event_id === 'reg-a');

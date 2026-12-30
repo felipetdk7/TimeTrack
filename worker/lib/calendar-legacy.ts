@@ -28,6 +28,40 @@ export type LegacyKind = 'same_time' | 'overlap' | 'same_start' | 'same_title';
 
 export type LegacyMatch = { entry: LegacyEntry; kind: LegacyKind; score: number };
 
+export type LegacySuggestion = { projectId?: string | null; taskId?: string | null };
+
+/**
+ * A previous entry counts as the event only when the project or task matches the
+ * suggestion, the overlap covers at least 80% of both durations, or the
+ * normalized titles are equivalent. Other candidates are only "possible".
+ */
+export function legacyStrength(
+  evt: LegacyEvent,
+  entry: LegacyEntry,
+  suggestion?: LegacySuggestion | null
+): 'strong' | 'weak' {
+  const title = calendarHistoryKey(evt.title || '');
+  const desc = calendarHistoryKey(entry.description || '');
+  if (title && desc && title === desc) return 'strong';
+  if (suggestion) {
+    if (suggestion.projectId && suggestion.projectId === entry.project_id) return 'strong';
+    if (suggestion.taskId && suggestion.taskId === entry.task_id) return 'strong';
+  }
+  const es = /^[0-9][0-9]:[0-9][0-9]/.test(evt.startTime) ? toMinutes(evt.startTime) : NaN;
+  const ee = /^[0-9][0-9]:[0-9][0-9]/.test(evt.endTime) ? toMinutes(evt.endTime) : NaN;
+  const s = clock(entry.started_at);
+  let e = clock(entry.ended_at);
+  if (s !== null && (e === null || e <= s) && entry.duration_seconds) {
+    e = s + Math.round(entry.duration_seconds / 60);
+  }
+  if (s === null || e === null || !Number.isFinite(es) || !Number.isFinite(ee)) return 'weak';
+  const overlap = Math.max(0, Math.min(e, ee) - Math.max(s, es));
+  const eventLen = ee - es;
+  const entryLen = e - s;
+  if (eventLen > 0 && entryLen > 0 && overlap / eventLen >= 0.8 && overlap / entryLen >= 0.8) return 'strong';
+  return 'weak';
+}
+
 export async function loadLegacyEntries(db: D1Database, userId: string): Promise<LegacyEntry[]> {
   const rows = await db
     .prepare(
@@ -86,7 +120,30 @@ export function compareLegacy(evt: LegacyEvent, entry: LegacyEntry): LegacyMatch
  * Entries already linked to another calendar event are not reused.
  * Stronger time matches are assigned before title-only matches.
  */
-export function matchLegacyEntries(events: LegacyEvent[], entries: LegacyEntry[]): Map<string, LegacyMatch> {
+export function matchLegacyEntries(
+  events: LegacyEvent[],
+  entries: LegacyEntry[],
+  suggestions?: Map<string, LegacySuggestion>
+): Map<string, LegacyMatch> {
+  return assignLegacy(events, entries, suggestions).strong;
+}
+
+export type PossibleLegacy = { entry: LegacyEntry; kind: LegacyKind };
+
+/** Weak candidates for events without a strong previous record, best candidate first. */
+export function findPossibleLegacy(
+  events: LegacyEvent[],
+  entries: LegacyEntry[],
+  suggestions?: Map<string, LegacySuggestion>
+): Map<string, PossibleLegacy> {
+  return assignLegacy(events, entries, suggestions).possible;
+}
+
+function assignLegacy(
+  events: LegacyEvent[],
+  entries: LegacyEntry[],
+  suggestions?: Map<string, LegacySuggestion>
+): { strong: Map<string, LegacyMatch>; possible: Map<string, PossibleLegacy> } {
   const linked = new Set(entries.map((e) => e.calendar_event_id).filter((v): v is string => Boolean(v)));
   const unlinked = entries.filter((e) => e.calendar_event_id === null);
   const byDate = new Map<string, LegacyEntry[]>();
@@ -106,14 +163,25 @@ export function matchLegacyEntries(events: LegacyEvent[], entries: LegacyEntry[]
     }
   }
   pairs.sort((a, b) => b.match.score - a.match.score || a.order.localeCompare(b.order));
+  const byId = new Map(events.map((e) => [e.id, e]));
+  const isStrong = (p: { eventId: string; match: LegacyMatch }) => {
+    const evt = byId.get(p.eventId);
+    return Boolean(evt) && legacyStrength(evt!, p.match.entry, suggestions?.get(p.eventId)) === 'strong';
+  };
   const result = new Map<string, LegacyMatch>();
   const used = new Set<string>();
   for (const p of pairs) {
+    if (!isStrong(p)) continue;
     if (result.has(p.eventId) || used.has(p.match.entry.id)) continue;
     result.set(p.eventId, p.match);
     used.add(p.match.entry.id);
   }
-  return result;
+  const possible = new Map<string, PossibleLegacy>();
+  for (const p of pairs) {
+    if (isStrong(p) || result.has(p.eventId) || possible.has(p.eventId) || used.has(p.match.entry.id)) continue;
+    possible.set(p.eventId, { entry: p.match.entry, kind: p.match.kind });
+  }
+  return { strong: result, possible };
 }
 
 export function legacyEvent(evt: { id: string; title: string; startIso: string; endIso: string }): LegacyEvent {

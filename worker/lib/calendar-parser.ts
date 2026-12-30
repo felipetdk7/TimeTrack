@@ -495,7 +495,7 @@ function findEventMatch(
     };
   }
 
-  if (!parsed) return {};
+  if (!parsed) return looseClientSuggestion(title, titleNorm, projects, clients, tasks);
   const prefixRaw = parsed.kind === 'bracket' ? parsed.projectName : parsed.clientName;
   const taskName = norm(parsed.taskName);
   const prefix = norm(prefixRaw);
@@ -536,6 +536,48 @@ function findEventMatch(
     };
   }
   return {};
+}
+
+/**
+ * Title without the "CLIENTE - tarea" format, e.g. "BML revisión cliente".
+ * If a whole word equals a client or project code, suggest that client's project
+ * with low confidence. The UI labels it and batches exclude it by default.
+ */
+function looseClientSuggestion(
+  title: string,
+  titleNorm: string,
+  projects: CatalogProject[],
+  clients: CatalogClient[],
+  tasks: CatalogTask[]
+): CatalogMatch {
+  void title;
+  void tasks;
+  const words = new Set(titleNorm.split(' ').filter((w) => w.length >= 2 && !GENERIC_PREFIXES.has(w)));
+  if (words.size === 0) return {};
+  const clientIds = new Set<string>();
+  for (const c of clients) {
+    const code = codeOf(c.name);
+    if (code && words.has(code)) clientIds.add(c.id);
+  }
+  const direct = projects.filter((p) => {
+    const code = codeOf(p.name);
+    return code && words.has(code);
+  });
+  for (const p of direct) if (p.clientId) clientIds.add(p.clientId);
+  const list = projects.filter((p) => direct.some((d) => d.id === p.id) || (p.clientId && clientIds.has(p.clientId)));
+  if (list.length === 0) return {};
+  if (clientIds.size > 1) return {};
+  if (list.length === 1) {
+    return { projectId: list[0].id, matchSource: 'suggested', confidence: 'low' };
+  }
+  const scored = list
+    .map((p) => ({ p, score: projectAreaScore(p.name, titleNorm) }))
+    .sort((a, b) => b.score - a.score || a.p.name.localeCompare(b.p.name));
+  if (scored[0].score > 0 && scored[0].score > (scored[1]?.score ?? 0)) {
+    return { projectId: scored[0].p.id, matchSource: 'suggested', confidence: 'low' };
+  }
+  // Several projects of the same client and no area hint: still suggest one, labeled low.
+  return { projectId: scored[0].p.id, matchSource: 'suggested', confidence: 'low' };
 }
 
 export function matchEventToCatalog(

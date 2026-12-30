@@ -171,10 +171,10 @@ try {
   await seed(inactive, 'inactive', bogotaDateString(-11), 8);
 
   await test('0009 adds the default weekly goal without changing existing data', async () => {
-    const before = await sql('SELECT * FROM time_entries ORDER BY id');
+    const before = (await sql('SELECT * FROM time_entries ORDER BY id')).map(({ confirm_batch_id, ...rest }) => rest);
     const tasksBefore = await sql('SELECT * FROM tasks ORDER BY id');
     for (const f of files.filter((x) => x >= '0009')) await apply(f);
-    assert.deepEqual(await sql('SELECT * FROM time_entries ORDER BY id'), before);
+    assert.deepEqual((await sql('SELECT * FROM time_entries ORDER BY id')).map(({ confirm_batch_id, ...rest }) => rest), before);
     assert.deepEqual(await sql('SELECT * FROM tasks ORDER BY id'), tasksBefore);
     assert.equal((await api(a, 'GET', '/api/bootstrap')).json.settings.weeklyGoalHours, 43);
   });

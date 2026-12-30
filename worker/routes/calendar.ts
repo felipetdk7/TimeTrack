@@ -1,5 +1,5 @@
 import type { D1Database } from '@cloudflare/workers-types';
-import { legacyEvent, loadLegacyEntries, matchLegacyEntries } from '../lib/calendar-legacy';
+import { findPossibleLegacy, legacyEvent, loadLegacyEntries, matchLegacyEntries } from '../lib/calendar-legacy';
 import { loadUserLock } from '../lib/unlocks';
 import type { GoogleCalendarEvent } from '../lib/google';
 import { Hono } from 'hono';
@@ -13,6 +13,12 @@ import { rememberCalendarMatch, rememberEntryMatchStatements } from '../lib/matc
 import {
   buildCalendarRows,
   confirmCalendarEvents,
+  loadLegacyRegisterDecisions,
+  loadLegacyRegisterDecisionEntries,
+  withoutEntry,
+  loadUserSlices,
+  findOverlap,
+  suggestForEvents,
   loadDiscardedIds,
   loadSyncedEvents,
   validCalendarEventId,
@@ -317,14 +323,18 @@ calendarRoutes.post('/calendar/confirm', requireAuth, async (c) => {
       });
     }
     const others = synced.events.filter((e) => e.id !== body.eventId).map(legacyEvent);
-    const legacy = matchLegacyEntries([...targets, ...others], await loadLegacyEntries(c.env.DB, userId));
+    const legacyEntries = await loadLegacyEntries(c.env.DB, userId);
+    const suggestionSource = stored ? [stored] : [];
+    const { suggestions } = await suggestForEvents(c.env.DB, userId, suggestionSource);
+    const legacy = matchLegacyEntries([...targets, ...others], legacyEntries, suggestions);
     let found = targets.map((t) => legacy.get(t.id)).find(Boolean);
     // The requested title may differ from the stored one; also try the saved notes.
     if (!found && body.note) {
       const entries = await loadLegacyEntries(c.env.DB, userId);
       found = matchLegacyEntries(
         [{ id: body.eventId, title: body.note, date: String(body.date || ''), startTime: String(body.startTime || ''), endTime: String(body.endTime || '') }],
-        entries
+        entries,
+        suggestions
       ).get(body.eventId);
     }
     if (found) {
@@ -332,6 +342,21 @@ calendarRoutes.post('/calendar/confirm', requireAuth, async (c) => {
         { error: 'Evento ya registrado.', matched_legacy: true, entryId: found.entry.id },
         400
       );
+    }
+    const decided = await loadLegacyRegisterDecisions(c.env.DB, userId);
+    if (!decided.has(body.eventId)) {
+      const possible = findPossibleLegacy([...targets, ...others], legacyEntries, suggestions);
+      const candidate = targets.map((t) => possible.get(t.id)).find(Boolean);
+      if (candidate) {
+        return c.json(
+          {
+            error: 'Posible registro previo. Indica si esa entrada es este evento antes de registrarlo.',
+            possible_previous: true,
+            entryId: candidate.entry.id,
+          },
+          409
+        );
+      }
     }
   }
 
@@ -368,8 +393,10 @@ calendarRoutes.post('/calendar/confirm', requireAuth, async (c) => {
     };
   }) || [];
 
-  if (hasOverlap(slices, userId, date, startTime, endTime)) {
-    return c.json({ error: 'Cruce de horario.' }, 400);
+  const dismissedEntry = (await loadLegacyRegisterDecisionEntries(c.env.DB, userId)).get(body.eventId);
+  if (hasOverlap(withoutEntry(slices, dismissedEntry), userId, date, startTime, endTime)) {
+    const overlapWith = findOverlap(withoutEntry(await loadUserSlices(c.env.DB, userId), dismissedEntry), date, startTime, endTime);
+    return c.json({ error: 'Cruce de horario.', overlapWith }, 400);
   }
 
   const { startedAt, endedAt, durationSeconds } = entryTimesToIso(
@@ -454,6 +481,7 @@ calendarRoutes.post('/calendar/confirm-batch', requireAuth, async (c) => {
         eventId: row.eventId as string,
         ...(row.projectId !== undefined ? { projectId: row.projectId as string | null } : {}),
         ...(row.taskId !== undefined ? { taskId: row.taskId as string | null } : {}),
+        ...(row.allowLowConfidence === true ? { allowLowConfidence: true } : {}),
       });
     }
   } else if (Array.isArray(body.eventIds)) {
@@ -467,15 +495,122 @@ calendarRoutes.post('/calendar/confirm-batch', requireAuth, async (c) => {
   if (selections.length === 0 || selections.length > 500) {
     return c.json({ error: 'Indica entre 1 y 500 eventos.' }, 400);
   }
+  if (body.label !== undefined && typeof body.label !== 'string') {
+    return c.json({ error: 'Etiqueta inválida.' }, 400);
+  }
   const synced = await loadSyncedEvents(c.env.DB, userId);
+  const dryRun = body.dryRun === true;
+  const batchId = dryRun ? undefined : 'batch-' + crypto.randomUUID();
+  if (batchId) {
+    await c.env.DB.prepare(
+      'INSERT INTO calendar_confirm_batches (id, user_id, label, created_at) VALUES (?, ?, ?, ?)'
+    )
+      .bind(batchId, userId, String(body.label || '').slice(0, 200), new Date().toISOString())
+      .run();
+  }
   const result = await confirmCalendarEvents(
     c.env.DB,
     { id: userId, isAdmin: c.get('userRole') === 'admin' },
     selections,
     synced.events,
-    { dryRun: body.dryRun === true }
+    { dryRun, skipLowConfidence: true, ...(batchId ? { batchId } : {}) }
   );
-  return c.json(result);
+  const created = result.results.filter((r) => r.result === 'registered').length;
+  if (batchId && created === 0) {
+    await c.env.DB.prepare('DELETE FROM calendar_confirm_batches WHERE id = ?').bind(batchId).run();
+  }
+  return c.json({ ...result, batchId: batchId && created > 0 ? batchId : null, undoWindowHours: UNDO_WINDOW_HOURS });
+});
+
+const UNDO_WINDOW_HOURS = 24;
+
+// Undoes one "Confirmar día/semana" batch: deletes only the entries it created, if still unlocked.
+calendarRoutes.post('/calendar/confirm-batch/:id/undo', requireAuth, async (c) => {
+  const userId = c.get('userId');
+  const batchId = c.req.param('id');
+  const batch = await c.env.DB.prepare(
+    'SELECT id, created_at, undone_at FROM calendar_confirm_batches WHERE id = ? AND user_id = ?'
+  )
+    .bind(batchId, userId)
+    .first<{ id: string; created_at: string; undone_at: string | null }>();
+  if (!batch) return c.json({ error: 'Lote no encontrado.' }, 404);
+  if (batch.undone_at) return c.json({ error: 'Este lote ya se deshizo.' }, 409);
+  if (Date.now() - Date.parse(batch.created_at) > UNDO_WINDOW_HOURS * 3600_000) {
+    return c.json({ error: 'El plazo para deshacer este lote (' + UNDO_WINDOW_HOURS + ' horas) ya pasó.' }, 400);
+  }
+  const rows =
+    (
+      await c.env.DB.prepare(
+        'SELECT id, started_at FROM time_entries WHERE user_id = ? AND confirm_batch_id = ?'
+      )
+        .bind(userId, batchId)
+        .all<{ id: string; started_at: string }>()
+    ).results || [];
+  const { isLocked } = await loadUserLock(c.env.DB, userId, c.get('userRole') === 'admin');
+  const removable = rows.filter((r) => !isLocked(bogotaDateFromIso(r.started_at)));
+  if (removable.length > 0) {
+    await c.env.DB.batch(
+      removable.map((r) =>
+        c.env.DB.prepare('DELETE FROM time_entries WHERE id = ? AND user_id = ? AND confirm_batch_id = ?').bind(r.id, userId, batchId)
+      )
+    );
+  }
+  const locked = rows.length - removable.length;
+  if (locked === 0) {
+    await c.env.DB.prepare("UPDATE calendar_confirm_batches SET undone_at = ? WHERE id = ?")
+      .bind(new Date().toISOString(), batchId)
+      .run();
+  }
+  return c.json({ ok: true, removed: removable.length, locked, removedIds: removable.map((r) => r.id) });
+});
+
+// Resolves a "Posible registro previo": link the candidate entry, or allow registering the event.
+calendarRoutes.post('/calendar/legacy-decision', requireAuth, async (c) => {
+  const userId = c.get('userId');
+  const body = await c.req.json<Record<string, unknown>>().catch(() => null);
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return c.json({ error: 'Solicitud inválida.' }, 400);
+  }
+  if (!validEventId(body.eventId) || (body.decision !== 'link' && body.decision !== 'register')) {
+    return c.json({ error: 'Solicitud inválida.' }, 400);
+  }
+  const eventId = body.eventId as string;
+  const synced = await loadSyncedEvents(c.env.DB, userId);
+  const state = await buildCalendarRows(c.env.DB, userId, c.get('userRole') === 'admin', synced.events);
+  const row = state.events.find((e) => e.id === eventId);
+  if (!row || row.status !== 'possible' || !row.possiblePrevious) {
+    return c.json({ error: 'Este evento no tiene un posible registro previo pendiente.' }, 409);
+  }
+  const entryId = row.possiblePrevious.entryId;
+  if (body.entryId !== undefined && body.entryId !== entryId) {
+    return c.json({ error: 'La entrada candidata cambió. Actualiza la página.' }, 409);
+  }
+  const now = new Date().toISOString();
+  if (body.decision === 'register') {
+    await c.env.DB.prepare(
+      "INSERT INTO calendar_legacy_decisions (user_id, calendar_event_id, entry_id, decision, decided_at) VALUES (?, ?, ?, 'register', ?) " +
+        "ON CONFLICT(user_id, calendar_event_id) DO UPDATE SET entry_id = excluded.entry_id, decision = 'register', decided_at = excluded.decided_at"
+    )
+      .bind(userId, eventId, entryId, now)
+      .run();
+    return c.json({ ok: true, decision: 'register' });
+  }
+  const linked = await c.env.DB.prepare(
+    'UPDATE time_entries SET calendar_event_id = ?1 WHERE id = ?2 AND user_id = ?3 AND calendar_event_id IS NULL ' +
+      'AND NOT EXISTS (SELECT 1 FROM time_entries o WHERE o.user_id = ?3 AND o.calendar_event_id = ?1)'
+  )
+    .bind(eventId, entryId, userId)
+    .run();
+  if (!linked.meta.changes) {
+    return c.json({ error: 'La entrada ya está vinculada a otro evento.' }, 409);
+  }
+  await c.env.DB.prepare(
+    "INSERT INTO calendar_legacy_decisions (user_id, calendar_event_id, entry_id, decision, decided_at) VALUES (?, ?, ?, 'linked', ?) " +
+      "ON CONFLICT(user_id, calendar_event_id) DO UPDATE SET entry_id = excluded.entry_id, decision = 'linked', decided_at = excluded.decided_at"
+  )
+    .bind(userId, eventId, entryId, now)
+    .run();
+  return c.json({ ok: true, decision: 'link', entryId });
 });
 
 calendarRoutes.post('/tasks', requireAuth, async (c) => {

@@ -1,6 +1,6 @@
 import type { D1Database } from '@cloudflare/workers-types';
 import type { GoogleCalendarEvent } from './google';
-import { legacyEvent, loadLegacyEntries, matchLegacyEntries } from './calendar-legacy';
+import { findPossibleLegacy, legacyEvent, loadLegacyEntries, matchLegacyEntries, type LegacySuggestion } from './calendar-legacy';
 import {
   matchEventToCatalog,
   shouldSkipCalendarTitle,
@@ -66,10 +66,142 @@ export type RegisteredInfo = {
   matchedLegacy?: boolean;
 };
 
+export type PossibleInfo = {
+  entryId: string;
+  hours: number;
+  projectId: string;
+  project: string;
+  taskId: string;
+  task: string;
+  date: string;
+  startTime: string;
+  endTime: string;
+  note: string;
+};
+
+export type OverlapInfo = {
+  entryId: string;
+  project: string;
+  task: string;
+  date: string;
+  startTime: string;
+  endTime: string;
+  note: string;
+};
+
+function entryHours(seconds: number | null | undefined) {
+  return Math.round(((seconds || 0) / 3600) * 100) / 100;
+}
+
+/** Events for which the user answered "No, registrar igual" to a possible previous record. */
+export async function loadLegacyRegisterDecisions(db: D1Database, userId: string): Promise<Set<string>> {
+  const rows = await db
+    .prepare(
+      "SELECT calendar_event_id FROM calendar_legacy_decisions WHERE user_id = ? AND decision = 'register'"
+    )
+    .bind(userId)
+    .all<{ calendar_event_id: string }>();
+  return new Set((rows.results || []).map((r) => r.calendar_event_id));
+}
+
+// Event -> candidate entry the user dismissed with "No, registrar igual".
+// That entry may overlap the event; the user already said it is a different record.
+export async function loadLegacyRegisterDecisionEntries(db: D1Database, userId: string): Promise<Map<string, string>> {
+  const rows = await db
+    .prepare(
+      "SELECT calendar_event_id, entry_id FROM calendar_legacy_decisions WHERE user_id = ? AND decision = 'register'"
+    )
+    .bind(userId)
+    .all<{ calendar_event_id: string; entry_id: string }>();
+  return new Map((rows.results || []).map((r) => [r.calendar_event_id, r.entry_id]));
+}
+
+export function withoutEntry<T extends { id: string }>(slices: T[], entryId: string | undefined): T[] {
+  return entryId ? slices.filter((x) => x.id !== entryId) : slices;
+}
+
+export async function loadPossibleByEvent(
+  db: D1Database,
+  userId: string,
+  events: GoogleCalendarEvent[],
+  suggestions: Map<string, LegacySuggestion>,
+  registered: Map<string, RegisteredInfo>
+): Promise<Map<string, PossibleInfo>> {
+  const out = new Map<string, PossibleInfo>();
+  if (events.length === 0) return out;
+  const dismissed = await loadLegacyRegisterDecisions(db, userId);
+  const possible = findPossibleLegacy(events.map(legacyEvent), await loadLegacyEntries(db, userId), suggestions);
+  for (const [eventId, { entry: e }] of possible) {
+    if (registered.has(eventId) || dismissed.has(eventId)) continue;
+    out.set(eventId, {
+      entryId: e.id,
+      hours: entryHours(e.duration_seconds),
+      projectId: e.project_id,
+      project: e.project_name,
+      taskId: e.task_id,
+      task: e.task_name || '',
+      date: bogotaDateFromIso(e.started_at),
+      startTime: bogotaTimeFromIso(e.started_at),
+      endTime: e.ended_at ? bogotaTimeFromIso(e.ended_at) : '',
+      note: e.description || '',
+    });
+  }
+  return out;
+}
+
+type UserSlice = {
+  id: string;
+  project: string;
+  task: string;
+  date: string;
+  startTime: string;
+  endTime: string;
+  note: string;
+};
+
+export async function loadUserSlices(db: D1Database, userId: string): Promise<UserSlice[]> {
+  const rows = await db
+    .prepare(
+      'SELECT e.id, e.started_at, e.ended_at, e.description, p.name AS project_name, t.name AS task_name ' +
+        'FROM time_entries e JOIN projects p ON p.id = e.project_id LEFT JOIN tasks t ON t.id = e.task_id ' +
+        'WHERE e.user_id = ? AND e.is_running = 0 AND e.ended_at IS NOT NULL'
+    )
+    .bind(userId)
+    .all<{ id: string; started_at: string; ended_at: string; description: string; project_name: string; task_name: string | null }>();
+  return (rows.results || []).map((r) => ({
+    id: r.id,
+    project: r.project_name,
+    task: r.task_name || '',
+    date: bogotaDateFromIso(r.started_at),
+    startTime: bogotaTimeFromIso(r.started_at),
+    endTime: bogotaTimeFromIso(r.ended_at),
+    note: r.description || '',
+  }));
+}
+
+export function findOverlap(slices: UserSlice[], date: string, startTime: string, endTime: string): OverlapInfo | null {
+  const s = toMinutes(startTime);
+  const e = toMinutes(endTime);
+  const hit = slices.find(
+    (x) => x.date === date && s < toMinutes(x.endTime) && toMinutes(x.startTime) < e
+  );
+  if (!hit) return null;
+  return {
+    entryId: hit.id,
+    project: hit.project,
+    task: hit.task,
+    date: hit.date,
+    startTime: hit.startTime,
+    endTime: hit.endTime,
+    note: hit.note,
+  };
+}
+
 export async function loadRegisteredByEvent(
   db: D1Database,
   userId: string,
-  events: GoogleCalendarEvent[] = []
+  events: GoogleCalendarEvent[] = [],
+  suggestions?: Map<string, LegacySuggestion>
 ): Promise<Map<string, RegisteredInfo>> {
   const rows =
     (
@@ -105,7 +237,7 @@ export async function loadRegisteredByEvent(
     });
   }
   if (events.length > 0) {
-    const legacy = matchLegacyEntries(events.map(legacyEvent), await loadLegacyEntries(db, userId));
+    const legacy = matchLegacyEntries(events.map(legacyEvent), await loadLegacyEntries(db, userId), suggestions);
     for (const [eventId, { entry: e }] of legacy) {
       if (map.has(eventId)) continue;
       map.set(eventId, {
@@ -149,7 +281,20 @@ export async function loadSyncedEvents(
   }
 }
 
-export type CalendarRowStatus = 'registered' | 'discarded' | 'locked' | 'unmatched' | 'pending';
+export type CalendarRowStatus = 'registered' | 'discarded' | 'locked' | 'possible' | 'unmatched' | 'pending';
+
+export async function suggestForEvents(db: D1Database, userId: string, events: GoogleCalendarEvent[]) {
+  const catalog = await loadCatalog(db);
+  const { learned, context } = await loadMatchInputs(db, userId);
+  const suggestions = new Map<string, LegacySuggestion>();
+  const matches = new Map<string, ReturnType<typeof matchEventToCatalog>>();
+  for (const evt of events) {
+    const match = matchEventToCatalog(evt.title, catalog.projects, catalog.tasks, catalog.clients, catalog.rules, learned, context);
+    matches.set(evt.id, match);
+    suggestions.set(evt.id, { projectId: match.projectId || null, taskId: match.taskId || null });
+  }
+  return { catalog, matches, suggestions };
+}
 
 export async function buildCalendarRows(
   db: D1Database,
@@ -157,9 +302,11 @@ export async function buildCalendarRows(
   isAdmin: boolean,
   events: GoogleCalendarEvent[]
 ) {
-  const catalog = await loadCatalog(db);
-  const { learned, context } = await loadMatchInputs(db, userId);
-  const registered = await loadRegisteredByEvent(db, userId, events);
+  const { catalog, matches, suggestions } = await suggestForEvents(db, userId, events);
+  const registered = await loadRegisteredByEvent(db, userId, events, suggestions);
+  const possible = await loadPossibleByEvent(db, userId, events, suggestions, registered);
+  const slices = await loadUserSlices(db, userId);
+  const dismissedEntries = await loadLegacyRegisterDecisionEntries(db, userId);
   const discardedIds = await loadDiscardedIds(db, userId);
   const discarded = new Set(discardedIds);
   const { lockDays, isLocked } = await loadUserLock(db, userId, isAdmin);
@@ -173,23 +320,21 @@ export async function buildCalendarRows(
     const endTime = bogotaTimeFromIso(evt.endIso);
     const durationMinutes = Math.max(0, toMinutes(endTime) - toMinutes(startTime));
     const reg = registered.get(evt.id) || null;
-    const match = matchEventToCatalog(
-      evt.title,
-      catalog.projects,
-      catalog.tasks,
-      catalog.clients,
-      catalog.rules,
-      learned,
-      context
-    );
+    const match = matches.get(evt.id)!;
+    const poss = reg ? null : possible.get(evt.id) || null;
     let status: CalendarRowStatus;
     if (reg) {
       status = 'registered';
       registeredCount++;
     } else if (discarded.has(evt.id)) status = 'discarded';
     else if (isLocked(date)) status = 'locked';
+    else if (poss) status = 'possible';
     else if (!match.projectId) status = 'unmatched';
     else status = 'pending';
+    const open = status === 'pending' || status === 'unmatched' || status === 'possible';
+    const overlapSlices = withoutEntry(slices, dismissedEntries.get(evt.id));
+    const found = open ? findOverlap(overlapSlices, date, startTime, endTime) : null;
+    const overlap = found && poss && found.entryId === poss.entryId ? null : found;
     rows.push({
       id: evt.id,
       calendarEventId: evt.id,
@@ -214,9 +359,11 @@ export async function buildCalendarRows(
             ...(reg.matchedLegacy ? { matchedLegacy: true } : {}),
           }
         : null,
+      possiblePrevious: poss && status === 'possible' ? poss : null,
+      overlap,
     });
   }
-  rows.sort((a, b) => (b.date + b.startTime).localeCompare(a.date + a.startTime));
+  rows.sort((a, b) => (a.date + a.startTime).localeCompare(b.date + b.startTime));
   return { events: rows, registeredCount, discardedIds, lockDays };
 }
 
@@ -224,6 +371,8 @@ export type ConfirmSelection = {
   eventId: string;
   projectId?: string | null;
   taskId?: string | null;
+  /** Include a low-confidence suggestion in a batch after the user reviewed it. */
+  allowLowConfidence?: boolean;
 };
 
 export type ConfirmOutcome = {
@@ -233,6 +382,8 @@ export type ConfirmOutcome = {
   reason?:
     | 'already_registered'
     | 'matched_legacy'
+    | 'possible_previous'
+    | 'low_confidence'
     | 'discarded'
     | 'no_project'
     | 'locked'
@@ -244,6 +395,9 @@ export type ConfirmOutcome = {
     | 'error';
   error?: string;
   entryId?: string;
+  confidence?: 'high' | 'medium' | 'low' | null;
+  possiblePrevious?: PossibleInfo;
+  overlapWith?: OverlapInfo | null;
   projectId?: string;
   project?: string;
   taskId?: string | null;
@@ -267,6 +421,8 @@ export function summarizeConfirm(outcomes: ConfirmOutcome[], dryRun: boolean) {
   const locked = count('locked');
   const already = count('already_registered') + count('matched_legacy');
   const discarded = count('discarded');
+  const possible = count('possible_previous');
+  const low = count('low_confidence');
   const overlap = count('overlap');
   const outside = count('out_of_window');
   const unavailable = count('lookup_unavailable');
@@ -274,12 +430,14 @@ export function summarizeConfirm(outcomes: ConfirmOutcome[], dryRun: boolean) {
     (o) =>
       o.result !== 'registered' &&
       o.result !== 'would_register' &&
-      !['no_project', 'locked', 'already_registered', 'matched_legacy', 'discarded', 'overlap', 'out_of_window', 'lookup_unavailable'].includes(o.reason || '')
+      !['no_project', 'locked', 'already_registered', 'matched_legacy', 'discarded', 'possible_previous', 'low_confidence', 'overlap', 'out_of_window', 'lookup_unavailable'].includes(o.reason || '')
   ).length;
   if (noProject) parts.push(noProject + ' sin proyecto');
   if (locked) parts.push(plural(locked, 'bloqueado', 'bloqueados'));
   if (already) parts.push(plural(already, 'ya registrado', 'ya registrados'));
   if (discarded) parts.push(plural(discarded, 'descartado', 'descartados'));
+  if (possible) parts.push(possible + ' con posible registro previo');
+  if (low) parts.push(low + ' con confianza baja');
   if (overlap) parts.push(overlap + ' con cruce de horario');
   if (outside) parts.push(outside + ' fuera del rango');
   if (unavailable) parts.push(unavailable + ' sin consultar en Calendar');
@@ -294,6 +452,8 @@ export function summarizeConfirm(outcomes: ConfirmOutcome[], dryRun: boolean) {
     skippedLocked: locked,
     skippedAlreadyRegistered: already,
     skippedDiscarded: discarded,
+    skippedPossiblePrevious: possible,
+    skippedLowConfidence: low,
     skippedOverlap: overlap,
     skippedOther: other,
   };
@@ -312,12 +472,24 @@ export async function confirmCalendarEvents(
   options: {
     dryRun?: boolean;
     unresolved?: Map<string, 'out_of_window' | 'lookup_unavailable'>;
+    /** Set for web batches: created entries get this id so the batch can be undone. */
+    batchId?: string;
+    /** Set for web batches: low-confidence suggestions are skipped unless allowed. */
+    skipLowConfidence?: boolean;
   } = {}
 ) {
   const dryRun = options.dryRun === true;
   const catalog = await loadCatalog(db);
   const { learned, context } = await loadMatchInputs(db, user.id);
-  const registered = await loadRegisteredByEvent(db, user.id, knownEvents);
+  const suggestions = new Map<string, LegacySuggestion>();
+  for (const evt of knownEvents) {
+    const m = matchEventToCatalog(evt.title, catalog.projects, catalog.tasks, catalog.clients, catalog.rules, learned, context);
+    suggestions.set(evt.id, { projectId: m.projectId || null, taskId: m.taskId || null });
+  }
+  const registered = await loadRegisteredByEvent(db, user.id, knownEvents, suggestions);
+  const possible = await loadPossibleByEvent(db, user.id, knownEvents, suggestions, registered);
+  const detailSlices = await loadUserSlices(db, user.id);
+  const dismissedEntries = await loadLegacyRegisterDecisionEntries(db, user.id);
   const discarded = new Set(await loadDiscardedIds(db, user.id));
   const { isLocked } = await loadUserLock(db, user.id, user.isAdmin);
   const byId = new Map(knownEvents.map((e) => [e.id, e]));
@@ -384,6 +556,11 @@ export async function confirmCalendarEvents(
       outcomes.push({ ...base, result: 'skipped', reason: 'discarded' });
       continue;
     }
+    const possibleMatch = possible.get(eventId);
+    if (possibleMatch) {
+      outcomes.push({ ...base, result: 'skipped', reason: 'possible_previous', possiblePrevious: possibleMatch });
+      continue;
+    }
     if (isLocked(date)) {
       outcomes.push({ ...base, result: 'skipped', reason: 'locked', error: 'Período cerrado.' });
       continue;
@@ -398,9 +575,26 @@ export async function confirmCalendarEvents(
       learned,
       context
     );
-    const projectId = typeof sel.projectId === 'string' && sel.projectId ? sel.projectId : match.projectId;
+    const explicitProject = typeof sel.projectId === 'string' && Boolean(sel.projectId);
+    const projectId = explicitProject ? sel.projectId : match.projectId;
     if (!projectId) {
       outcomes.push({ ...base, result: 'skipped', reason: 'no_project' });
+      continue;
+    }
+    if (
+      options.skipLowConfidence &&
+      (!explicitProject || projectId === match.projectId) &&
+      match.confidence === 'low' &&
+      sel.allowLowConfidence !== true
+    ) {
+      outcomes.push({
+        ...base,
+        result: 'skipped',
+        reason: 'low_confidence',
+        confidence: 'low',
+        projectId,
+        project: catalog.projects.find((p) => p.id === projectId)?.name,
+      });
       continue;
     }
     const project = catalog.projects.find((p) => p.id === projectId);
@@ -417,8 +611,15 @@ export async function confirmCalendarEvents(
       outcomes.push({ ...base, result: 'skipped', reason: 'invalid', error: timeError });
       continue;
     }
-    if (hasOverlap(slices, user.id, date, startTime, endTime)) {
-      outcomes.push({ ...base, result: 'skipped', reason: 'overlap', error: 'Cruce de horario.' });
+    const dismissedEntry = dismissedEntries.get(eventId);
+    if (hasOverlap(withoutEntry(slices, dismissedEntry), user.id, date, startTime, endTime)) {
+      outcomes.push({
+        ...base,
+        result: 'skipped',
+        reason: 'overlap',
+        error: 'Cruce de horario.',
+        overlapWith: findOverlap(withoutEntry(detailSlices, dismissedEntry), date, startTime, endTime),
+      });
       continue;
     }
 
@@ -439,6 +640,7 @@ export async function confirmCalendarEvents(
         taskId: task.id,
         task: task.name,
         hours,
+        confidence: explicitProject && projectId !== match.projectId ? null : match.confidence ?? null,
       });
       slices.push({ id: 'dry-' + eventId, userId: user.id, date, startTime, endTime });
       continue;
@@ -476,6 +678,9 @@ export async function confirmCalendarEvents(
       }
       continue;
     }
+    if (options.batchId) {
+      await db.prepare('UPDATE time_entries SET confirm_batch_id = ? WHERE id = ?').bind(options.batchId, id).run();
+    }
     const written = await db
       .prepare('SELECT task_id FROM time_entries WHERE id = ?')
       .bind(id)
@@ -492,6 +697,7 @@ export async function confirmCalendarEvents(
       taskId: written?.task_id ?? task.id,
       task: writtenTask?.name ?? task.name,
       hours,
+      confidence: explicitProject && projectId !== match.projectId ? null : match.confidence ?? null,
     });
     registered.set(eventId, {
       entryId: id,

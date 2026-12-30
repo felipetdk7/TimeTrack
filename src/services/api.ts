@@ -304,11 +304,22 @@ export const api = {
       body: JSON.stringify({ spreadsheetId, sheetTitle }),
     }),
   confirmCalendarBatch: (
-    events: Array<{ eventId: string; projectId?: string; taskId?: string }>
+    events: import('../data/store').CalendarBatchEvent[],
+    options: { dryRun?: boolean; label?: string } = {}
   ) =>
     apiFetch<import('../data/store').CalendarConfirmBatchResult>('/api/calendar/confirm-batch', {
       method: 'POST',
-      body: JSON.stringify({ events }),
+      body: JSON.stringify({ events, dryRun: options.dryRun === true, label: options.label || '' }),
+    }),
+  undoCalendarBatch: (batchId: string) =>
+    apiFetch<{ ok: boolean; removed: number; locked: number }>(
+      '/api/calendar/confirm-batch/' + encodeURIComponent(batchId) + '/undo',
+      { method: 'POST', body: JSON.stringify({}) }
+    ),
+  decideLegacyMatch: (eventId: string, decision: 'link' | 'register', entryId?: string) =>
+    apiFetch<{ ok: boolean }>('/api/calendar/legacy-decision', {
+      method: 'POST',
+      body: JSON.stringify({ eventId, decision, ...(entryId ? { entryId } : {}) }),
     }),
   myCalendarRules: () => apiFetch<{ rules: CalendarUserRule[] }>('/api/calendar/my-rules'),
   saveMyCalendarRule: (rule: { type: string; pattern: string; projectId: string; taskId?: string | null }) =>
