@@ -4,7 +4,7 @@ export function describeCalendarSync(
 ): { label: string; stale: boolean } {
   const time = lastSync ? new Date(lastSync).getTime() : NaN;
   if (!Number.isFinite(time)) {
-    return { label: 'Última sincronización: nunca', stale: true };
+    return { label: 'Calendario sin sincronizar', stale: true };
   }
   const elapsed = Math.max(0, now - time);
   const minutes = Math.floor(elapsed / 60_000);
@@ -14,9 +14,10 @@ export function describeCalendarSync(
   if (days >= 1) relative = 'hace ' + days + (days === 1 ? ' día' : ' días');
   else if (hours >= 1) relative = 'hace ' + hours + ' h';
   else if (minutes >= 1) relative = 'hace ' + minutes + ' min';
+  const stale = elapsed > 24 * 60 * 60 * 1000;
   return {
-    label: 'Última sincronización: ' + relative,
-    stale: elapsed > 24 * 60 * 60 * 1000,
+    label: (stale ? 'Calendario · ' : 'Calendario al día · ') + relative,
+    stale,
   };
 }
 

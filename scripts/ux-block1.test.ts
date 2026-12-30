@@ -640,10 +640,10 @@ try {
   await test('relative sync labels and 24-hour warning', () => {
     const now = Date.parse('2026-12-29T20:00:00Z');
     const ago = (ms: number) => new Date(now - ms).toISOString();
-    assert.deepEqual(describeCalendarSync(null, now), { label: 'Última sincronización: nunca', stale: true });
-    assert.equal(describeCalendarSync(ago(10_000), now).label, 'Última sincronización: justo ahora');
-    assert.equal(describeCalendarSync(ago(5 * 60_000), now).label, 'Última sincronización: hace 5 min');
-    assert.equal(describeCalendarSync(ago(2 * 3600_000), now).label, 'Última sincronización: hace 2 h');
+    assert.deepEqual(describeCalendarSync(null, now), { label: 'Calendario sin sincronizar', stale: true });
+    assert.equal(describeCalendarSync(ago(10_000), now).label, 'Calendario al día · justo ahora');
+    assert.equal(describeCalendarSync(ago(5 * 60_000), now).label, 'Calendario al día · hace 5 min');
+    assert.equal(describeCalendarSync(ago(2 * 3600_000), now).label, 'Calendario al día · hace 2 h');
     assert.equal(describeCalendarSync(ago(24 * 3600_000), now).stale, false);
     assert.equal(describeCalendarSync(ago(24 * 3600_000 + 1), now).stale, true);
     assert.equal(describeCalendarSync('invalid', now).stale, true);

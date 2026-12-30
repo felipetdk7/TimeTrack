@@ -1900,7 +1900,7 @@ export default function App() {
                     : 'text-slate-400'
                 }`}
               />
-              <span>Google Calendar</span>
+              <span>Calendario</span>
               {pendingSuggestionsCount > 0 && (
                 <span className="ml-auto font-mono tabular-nums text-xs font-bold text-amber-700">
                   {pendingSuggestionsCount}
@@ -2965,7 +2965,7 @@ export default function App() {
               <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between pb-3 border-b border-slate-200 gap-3">
                 <div>
                   <h1 className="text-2xl font-bold tracking-tight text-slate-900">
-                    Google Calendar
+                    Calendario
                   </h1>
                   <p className="text-xs text-slate-500">
                     Los eventos de tu calendario con formato{' '}
@@ -2990,7 +2990,7 @@ export default function App() {
 
                   <div className="flex items-center space-x-2 bg-white border border-slate-200 px-3 py-1.5 rounded-lg">
                     <span className="text-xs text-slate-600 font-medium">
-                      Sync activo:
+                      Calendario activo:
                     </span>
                     <button
                       onClick={() =>
