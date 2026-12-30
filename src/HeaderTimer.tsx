@@ -32,7 +32,7 @@ export function HeaderTimerSwitch({
       }}
       className="max-w-[150px] sm:max-w-[180px] bg-slate-800 border border-slate-600 text-slate-100 rounded-lg px-2 py-1.5 text-xs cursor-pointer"
     >
-      <option value="">{timer.taskId ? 'Cambiar de tarea…' : 'Iniciar temporizador…'}</option>
+      <option value="">{timer.taskId ? 'Cambiar de tarea…' : 'Iniciar en…'}</option>
       {options.map((o) => (
         <option key={o.id} value={o.id}>{o.label}</option>
       ))}

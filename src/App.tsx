@@ -1691,7 +1691,7 @@ export default function App() {
           ) : (
             <div className="text-xs text-slate-400 flex items-center gap-1.5">
               <Clock className="w-4 h-4 text-slate-500" />
-              <span>Sin temporizador activo</span>
+              <span>Sin temporizador</span>
             </div>
           )}
         </div>
