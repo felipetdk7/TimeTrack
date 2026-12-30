@@ -2352,6 +2352,28 @@ export default function App() {
                   </>
                 )}
 
+                {weekView === 'list' && (primaryAction.mode === 'confirm' || primaryAction.mode === 'review') && (
+                  <div className="tt-mbar" data-testid="mobile-primary-bar">
+                    <button
+                      type="button"
+                      className={'tt-btn ' + (primaryAction.mode === 'confirm' ? 'tt-btn-primary' : 'tt-btn-ghost')}
+                      disabled={calendarBatchBusy}
+                      onClick={() => {
+                        if (primaryAction.mode === 'confirm') {
+                          void runCalendarBatch(weekAllEvents, weekScope, weekScope);
+                        } else {
+                          const first = document.querySelector<HTMLElement>('.tt-wk-row.rev');
+                          first?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                        }
+                      }}
+                    >
+                      {primaryAction.mode === 'confirm'
+                        ? 'Confirmar lo sugerido (' + primaryAction.batchReadyCount + ')'
+                        : 'Revisar pendientes (' + primaryAction.pendingCount + ')'}
+                    </button>
+                  </div>
+                )}
+
                 {weekView === 'timesheet' && (
                   <Timesheet
                     embedded
