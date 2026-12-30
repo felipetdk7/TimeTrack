@@ -25,10 +25,16 @@ import {
   Shield,
   CalendarPlus,
   Upload,
+  ChevronLeft,
+  ChevronRight,
+  Lock,
 } from 'lucide-react';
 import { AgentsPanel } from './AgentsPanel';
 import { ThemeToggle } from './ThemeToggle';
-import { StatusBadge, type StatusKind } from './components/StatusBadge';
+import { WeekList } from './components/WeekList';
+import { buildWeekDays, formatHoursEs, getPrimaryActionState } from './data/weekList';
+import { mondayOfWeek } from './data/timesheet';
+import { formatRange, shiftDate } from './data/periods';
 import { readInitialNavigation, resolveNavigation, type NavTab, type SettingsSection, type WeekViewMode } from './data/navigation';
 import { CalendarSyncStatus } from './CalendarSyncStatus';
 import { Timesheet, TaskProgress } from './Timesheet';
@@ -36,7 +42,7 @@ import { TaskAssignmentPanel, WeeklyGoalSettings } from './TimesheetAdmin';
 import { HeaderTimerSwitch, useTaskHours } from './HeaderTimer';
 import { AdminUnlockPanel, PeriodBanner, PeriodHeaderHint, UnlockRequestDialog } from './PeriodPanels';
 import { AdminPrefixRulesPanel, MyCalendarRulesPanel } from './CalendarRulesPanels';
-import { calendarEmptySummary, describeCalendarSync } from './data/calendarSync';
+import { describeCalendarSync } from './data/calendarSync';
 import { KanbanBoard, sortTasksByPosition } from './Kanban';
 import {
   useTimeTrackStore,
@@ -136,100 +142,6 @@ const UserAvatar = ({
   );
 };
 
-type PickerProject = { id: string; name: string; client: string; active: boolean };
-
-function ProjectSearchPicker({
-  projects,
-  value,
-  onChange,
-  placeholder = 'Buscar proyecto o cliente…',
-}: {
-  projects: PickerProject[];
-  value: string;
-  onChange: (projectId: string) => void;
-  placeholder?: string;
-}) {
-  const selected = projects.find((p) => p.id === value) || null;
-  const labelOf = (p: PickerProject) => p.name + ' · ' + p.client;
-  const [query, setQuery] = useState('');
-  const [open, setOpen] = useState(false);
-  const normText = (v: string) =>
-    v.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase();
-  const terms = normText(query).split(/\s+/).filter(Boolean);
-  const filtered = projects
-    .filter((p) => p.active)
-    .filter((p) => {
-      const hay = normText(p.name + ' ' + p.client);
-      return terms.every((t) => hay.includes(t));
-    })
-    .slice(0, 60);
-
-  return (
-    <div className="relative w-full sm:w-72 min-w-0">
-      <input
-        type="text"
-        role="combobox"
-        aria-expanded={open}
-        value={open ? query : selected ? labelOf(selected) : ''}
-        placeholder={selected ? labelOf(selected) : placeholder}
-        onFocus={() => {
-          setQuery('');
-          setOpen(true);
-        }}
-        onChange={(e) => {
-          setQuery(e.target.value);
-          setOpen(true);
-        }}
-        onBlur={() => setTimeout(() => setOpen(false), 150)}
-        onKeyDown={(e) => {
-          if (e.key === 'Escape') setOpen(false);
-          if (e.key === 'Enter' && filtered.length > 0) {
-            e.preventDefault();
-            onChange(filtered[0].id);
-            setOpen(false);
-          }
-        }}
-        className="w-full text-xs border border-slate-200 rounded-lg px-2.5 py-1.5 bg-white text-slate-800 focus:outline-none focus:border-emerald-500"
-      />
-      {selected && !open && (
-        <button
-          type="button"
-          aria-label="Quitar proyecto"
-          onMouseDown={(e) => e.preventDefault()}
-          onClick={() => onChange('')}
-          className="absolute right-1.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 text-xs px-1 cursor-pointer"
-        >
-          ×
-        </button>
-      )}
-      {open && (
-        <ul className="absolute z-30 mt-1 max-h-60 w-full min-w-[16rem] overflow-y-auto rounded-lg border border-slate-200 bg-white shadow-lg">
-          {filtered.length === 0 ? (
-            <li className="px-3 py-2 text-xs text-slate-400">Sin resultados</li>
-          ) : (
-            filtered.map((p) => (
-              <li key={p.id}>
-                <button
-                  type="button"
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => {
-                    onChange(p.id);
-                    setOpen(false);
-                  }}
-                  className={'w-full text-left px-3 py-1.5 text-xs hover:bg-emerald-50 cursor-pointer ' + (p.id === value ? 'bg-emerald-50 text-emerald-800 font-semibold' : 'text-slate-700')}
-                >
-                  <span className="font-medium">{p.name}</span>
-                  <span className="text-slate-400"> · {p.client}</span>
-                </button>
-              </li>
-            ))
-          )}
-        </ul>
-      )}
-    </div>
-  );
-}
-
 export default function App() {
   const store = useTimeTrackStore();
   const {
@@ -295,6 +207,7 @@ export default function App() {
   // UI State
   const [activeTab, setActiveTabRaw] = useState<NavTab>('week');
   const [weekView, setWeekView] = useState<WeekViewMode>('list');
+  const [selectedWeek, setSelectedWeek] = useState<string>(() => mondayOfWeek(getBogotaDateString(0)));
   const [settingsSection, setSettingsSection] = useState<SettingsSection>('rules');
   const setActiveTab = useCallback(
     (target: string) => {
@@ -384,7 +297,6 @@ export default function App() {
   // Sync state
   const [isSyncing, setIsSyncing] = useState(false);
   const [showDiscardedCalendar, setShowDiscardedCalendar] = useState(false);
-  const [calendarListFilter, setCalendarListFilter] = useState<'review' | 'registered' | 'discarded' | 'all'>('review');
   const [calendarBatchBusy, setCalendarBatchBusy] = useState(false);
   const [calendarBatchSummary, setCalendarBatchSummary] = useState('');
   const [batchPreview, setBatchPreview] = useState<{
@@ -698,6 +610,8 @@ export default function App() {
     endTime?: string;
     note?: string;
     calendarEventId?: string;
+    projectId?: string;
+    taskId?: string;
   }) => {
     setEditingEntry(null);
     setFormDate(prefill?.date || getBogotaDateString(0));
@@ -709,11 +623,11 @@ export default function App() {
     setFormSuccess('');
 
     const activeProjects = projects.filter((p) => p.active);
-    if (activeProjects.length > 0) {
-      const initialProjId = activeProjects[0].id;
+    const initialProjId = prefill?.projectId || activeProjects[0]?.id || '';
+    if (initialProjId) {
       setFormProject(initialProjId);
       const matchedTasks = tasks.filter((t) => t.projectId === initialProjId);
-      setFormTask(matchedTasks.length > 0 ? matchedTasks[0].id : '');
+      setFormTask(prefill?.taskId || (matchedTasks.length > 0 ? matchedTasks[0].id : ''));
     } else {
       setFormProject('');
       setFormTask('');
@@ -1951,190 +1865,329 @@ export default function App() {
           )}
 
           {/* TAB 1: MI SEMANA */}
-          {activeTab === 'week' && weekView === 'list' && (
-            <div className="space-y-6">
-              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between pb-3 border-b border-slate-200 gap-3">
-                <div>
-                  <h1 className="text-2xl font-bold tracking-tight text-slate-900">
-                    ¡Hola, {activeUser.name}!
-                  </h1>
-                  <p className="text-xs text-slate-500">
-                    Resumen de tu semana · Zona Horaria: América/Bogotá{' '}
-                    <button type="button" onClick={() => setActiveTab('timesheet')} className="underline text-emerald-700 font-semibold cursor-pointer">
-                      Ver hoja de horas
+          {activeTab === 'week' && (() => {
+            const todayIso = getBogotaDateString(0);
+            const currentMonday = mondayOfWeek(todayIso);
+            const isCurrentWeek = selectedWeek === currentMonday;
+            const myEntries = entries.filter((e) => e.userId === activeUser.id);
+            const weekDays = buildWeekDays({
+              weekStart: selectedWeek,
+              today: todayIso,
+              events: calendarEvents,
+              entries: myEntries,
+              picks: calendarPicks,
+              lockDays: settings.lockDays,
+              isAdmin: activeUser.role === 'Admin',
+              unlocks: store.periods.unlocks,
+            });
+            const weekRegisteredMinutes = weekDays.reduce((s, d) => s + d.registeredMinutes, 0);
+            const weekRegisteredHours = weekRegisteredMinutes / 60;
+            const weekPercent = weeklyGoal > 0 ? Math.min(100, (weekRegisteredHours / weeklyGoal) * 100) : 0;
+            const weekScope = 'Semana del ' + formatRange(selectedWeek, shiftDate(selectedWeek, 6));
+            const weekAllEvents = weekDays.flatMap((d) =>
+              d.items.filter((it): it is Extract<typeof it, { kind: 'event' }> => it.kind === 'event').map((it) => it.event)
+            );
+            const primaryAction = getPrimaryActionState(weekDays, isCalendarConnected);
+            const dayShorts = ['Lun', 'Mar', 'Mié', 'Jue', 'Vie', 'Sáb', 'Dom'];
+
+            const scrollToFirstPending = () => {
+              const first = document.querySelector<HTMLElement>('[data-testid="calendar-event"][data-status="Por revisar"]');
+              first?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            };
+
+            return (
+              <div className="space-y-3" data-testid="mi-semana">
+                <div className="tt-wk-head">
+                  <div className="tt-wk-title">
+                    <h1>Mi semana</h1>
+                    <span className="tt-wk-range" data-testid="week-range">
+                      {formatRange(selectedWeek, shiftDate(selectedWeek, 6))}
+                    </span>
+                  </div>
+                  <div className="tt-wk-nav">
+                    <button
+                      type="button"
+                      aria-label="Semana anterior"
+                      onClick={() => setSelectedWeek(shiftDate(selectedWeek, -7))}
+                      className="tt-btn tt-btn-secondary tt-btn-sm"
+                    >
+                      <ChevronLeft className="w-4 h-4" />
                     </button>
-                  </p>
-                </div>
-                <div className="flex items-center space-x-3">
-                  <button
-                    onClick={() => openNewEntryModal()}
-                    className="bg-slate-900 hover:bg-slate-800 text-white px-4 py-2 rounded-lg text-xs font-semibold flex items-center gap-1.5 shadow-sm transition-colors cursor-pointer whitespace-nowrap"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    Registrar tiempo manual
-                  </button>
-                </div>
-              </div>
-
-              <PeriodBanner
-                periods={store.periods}
-                lockDays={settings.lockDays}
-                isAdmin={activeUser.role === 'Admin'}
-                onRequest={(date) => setUnlockDialog({ date })}
-                onAdmin={() => setActiveTab('settings')}
-              />
-
-              {/* Weekly Progress Bar Grid */}
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-                <div className="bg-white rounded-xl p-5 border border-slate-200 flex flex-col justify-between">
-                  <div>
-                    <span className="text-xs font-semibold text-slate-500">
-                      Total esta semana
-                    </span>
-                    <h3 className="text-3xl font-mono tabular-nums font-bold text-slate-900 mt-1">
-                      {(myWeekTotal / 60).toFixed(1)} h
-                    </h3>
+                    <button
+                      type="button"
+                      aria-label="Semana siguiente"
+                      onClick={() => setSelectedWeek(shiftDate(selectedWeek, 7))}
+                      className="tt-btn tt-btn-secondary tt-btn-sm"
+                    >
+                      <ChevronRight className="w-4 h-4" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedWeek(currentMonday)}
+                      className="tt-btn tt-btn-secondary tt-btn-sm"
+                    >
+                      {isCurrentWeek ? 'Esta semana' : 'Volver a esta semana'}
+                    </button>
                   </div>
-                  <div className="mt-4 pt-3 border-t border-slate-100 text-xs text-slate-500 flex justify-between">
-                    <span>Meta: {weeklyGoal}h semanales</span>
-                    <span className="font-semibold text-emerald-700 font-mono tabular-nums">
-                      {Math.round((myWeekTotal / (weeklyGoal * 60)) * 100)}%
-                    </span>
+                  <span className="tt-spacer" />
+                  <div className="tt-wk-view" role="tablist" aria-label="Vista de Mi semana" data-testid="week-view-toggle">
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={weekView === 'list'}
+                      onClick={() => setWeekView('list')}
+                      className={weekView === 'list' ? 'on' : undefined}
+                    >
+                      Lista
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={weekView === 'timesheet'}
+                      onClick={() => setWeekView('timesheet')}
+                      className={weekView === 'timesheet' ? 'on' : undefined}
+                    >
+                      Hoja de horas
+                    </button>
                   </div>
                 </div>
 
-                <div className="bg-white rounded-xl p-5 border border-slate-200 md:col-span-2">
-                  <span className="text-xs font-semibold text-slate-500">
-                    Horas diarias
-                  </span>
-                  <div className="grid grid-cols-7 gap-2 mt-4 text-center">
-                    {Object.values(myWeekDays).map((day) => {
-                      const hours = day.loggedMinutes / 60;
-                      const isToday = day.date === getBogotaDateString(0);
-                      return (
-                        <div key={day.date} className="flex flex-col items-center">
-                          <span
-                            className={`text-xs font-semibold leading-none ${
-                              isToday ? 'text-emerald-700' : 'text-slate-500'
-                            }`}
-                          >
-                            {day.dayName}
-                          </span>
-                          <span className="text-[11px] font-mono tabular-nums text-slate-400 mt-0.5">
-                            {day.date.split('-')[2]}
-                          </span>
+                <PeriodBanner
+                  periods={store.periods}
+                  lockDays={settings.lockDays}
+                  isAdmin={activeUser.role === 'Admin'}
+                  onRequest={(date) => setUnlockDialog({ date })}
+                  onAdmin={() => {
+                    setSettingsSection('team');
+                    setActiveTab('settings');
+                  }}
+                />
 
-                          <div className="w-3.5 h-20 bg-slate-100 rounded-full mt-2 relative overflow-hidden">
-                            <div
-                              className={`absolute bottom-0 left-0 right-0 rounded-full transition-all duration-300 ${
-                                isToday ? 'bg-emerald-600' : 'bg-slate-400'
-                              }`}
-                              style={{
-                                height: `${Math.min(
-                                  100,
-                                  (day.loggedMinutes / 480) * 100
-                                )}%`,
-                              }}
-                            ></div>
-                          </div>
+                <section className="tt-wk-summary" data-testid="week-summary">
+                  <div className="tt-wk-tot">
+                    <span className="k">Registrado esta semana</span>
+                    <span className="v">
+                      {formatHoursEs(weekRegisteredHours)} h <small>de {formatHoursEs(weeklyGoal)} h</small>
+                    </span>
+                    <span className="k">
+                      {weekRegisteredHours >= weeklyGoal
+                        ? 'Meta cumplida'
+                        : 'Faltan ' + formatHoursEs(weeklyGoal - weekRegisteredHours) + ' h'}
+                    </span>
+                  </div>
 
-                          <span className="text-xs font-mono tabular-nums font-semibold text-slate-700 mt-1.5">
-                            {hours > 0 ? hours.toFixed(1) : '-'}
-                          </span>
+                  <div className="tt-wk-mid">
+                    <div
+                      className="tt-wk-bar"
+                      role="progressbar"
+                      aria-label="Progreso semanal"
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-valuenow={Math.round(weekPercent)}
+                    >
+                      <i style={{ width: weekPercent + '%' }} />
+                    </div>
+                    <div className="tt-wk-days7">
+                      {weekDays.map((d, idx) => (
+                        <div key={d.date} className={d.isToday ? 'today' : undefined}>
+                          <span>{dayShorts[idx]} {Number(d.date.slice(8, 10))}</span>
+                          <b>{d.registeredMinutes > 0 ? formatHoursEs(d.registeredMinutes / 60) : '–'}</b>
                         </div>
-                      );
-                    })}
-                  </div>
-                </div>
-              </div>
-
-              {isCalendarConnected && pendingSuggestionsCount > 0 && (
-                <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-                  <div className="flex items-start gap-3">
-                    <span className="bg-emerald-100 p-2 rounded-lg text-emerald-800 shrink-0">
-                      <Calendar className="w-5 h-5" />
-                    </span>
-                    <div>
-                      <h4 className="text-sm font-semibold text-emerald-950">
-                        Sugerencias de Google Calendar disponibles
-                      </h4>
-                      <p className="text-xs text-emerald-800 mt-0.5">
-                        Tienes {pendingSuggestionsCount} evento(s) que coinciden
-                        con tus proyectos y tareas listos para confirmar en un clic.
-                      </p>
+                      ))}
                     </div>
                   </div>
-                  <button
-                    onClick={() => setActiveTab('calendar')}
-                    className="bg-emerald-600 hover:bg-emerald-700 text-white px-3.5 py-2 rounded-lg text-xs font-semibold whitespace-nowrap self-start sm:self-center transition-colors cursor-pointer"
-                  >
-                    Revisar y confirmar ({pendingSuggestionsCount})
-                  </button>
-                </div>
-              )}
 
-              {/* Calendar Connection / Suggestions Banner */}
-              {!isCalendarConnected && (
-                <div className="bg-white border border-slate-200 rounded-xl p-4">
-                  <CalendarSyncStatus
-                    variant="banner"
-                    lastSync={lastCalendarSync}
-                    isSyncing={isSyncing}
-                    onSync={() => void handleSyncNow()}
-                  />
-                </div>
-              )}
-              {isCalendarConnected && (
-                <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-                  <div className="flex items-start gap-3">
-                    <span className="bg-slate-100 p-2 rounded-lg text-slate-700 shrink-0">
-                      <Calendar className="w-5 h-5" />
-                    </span>
-                    <div>
-                      <h4 className="text-sm font-semibold text-slate-900">
-                        {lastCalendarSync
-                          ? 'Google Calendar sincronizado'
-                          : 'Conecta tu Google Calendar para sincronizar eventos'}
-                      </h4>
-                      <p className="text-xs text-slate-500 mt-0.5">
-                        Autoriza tu sesión actual para leer los eventos de tu calendario y generar sugerencias de tiempo.
-                      </p>
-                      <CalendarSyncStatus
-                        variant="banner"
-                        lastSync={lastCalendarSync}
-                        isSyncing={isSyncing}
-                        onSync={() => void handleSyncNow()}
-                      />
+                  {weekView === 'list' && (
+                    <div className="tt-wk-cta" data-testid="week-primary-cta">
+                      {primaryAction.mode === 'confirm' && (
+                        <>
+                          <button
+                            type="button"
+                            data-testid="confirm-week"
+                            disabled={calendarBatchBusy}
+                            onClick={() => void runCalendarBatch(weekAllEvents, weekScope, weekScope)}
+                            className="tt-btn tt-btn-primary"
+                          >
+                            Confirmar lo sugerido ({primaryAction.batchReadyCount})
+                          </button>
+                          <span className="tt-wk-cta-sub">Verás la lista antes de guardar</span>
+                        </>
+                      )}
+                      {primaryAction.mode === 'review' && (
+                        <>
+                          <button
+                            type="button"
+                            data-testid="review-pending-cta"
+                            onClick={scrollToFirstPending}
+                            className="tt-btn tt-btn-secondary"
+                          >
+                            Revisar pendientes ({primaryAction.pendingCount})
+                          </button>
+                          <span className="tt-wk-cta-sub">Requieren tu decisión</span>
+                        </>
+                      )}
+                      {primaryAction.mode === 'done' && (
+                        <span className="tt-wk-done" data-testid="week-all-done">
+                          <Check className="w-4 h-4" />
+                          Semana al día
+                        </span>
+                      )}
+                      {primaryAction.mode === 'connect' && (
+                        <button
+                          type="button"
+                          onClick={calendarNotice?.needsGoogleAuth ? connectGoogleCalendar : () => void handleSyncNow()}
+                          disabled={isLoggingIn || isSyncing}
+                          className="tt-btn tt-btn-primary"
+                        >
+                          {isSyncing ? 'Sincronizando…' : 'Conectar Google Calendar'}
+                        </button>
+                      )}
                     </div>
-                  </div>
-                  {(!describeCalendarSync(lastCalendarSync).stale || calendarNotice?.needsGoogleAuth) && (
-                  <button
-                    onClick={() => {
-                      if (calendarNotice?.needsGoogleAuth) {
-                        connectGoogleCalendar();
-                        return;
-                      }
-                      void handleSyncNow().then((ok) => {
-                        if (ok) setActiveTab('calendar');
-                      });
-                    }}
-                    disabled={isLoggingIn || isSyncing}
-                    className="bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white px-4 py-2 rounded-lg text-xs font-semibold whitespace-nowrap self-start sm:self-center transition-colors cursor-pointer"
-                  >
-                    {isLoggingIn || isSyncing
-                      ? 'Conectando...'
-                      : calendarNotice?.needsGoogleAuth
-                      ? 'Conectar Google Calendar'
-                      : lastCalendarSync
-                      ? 'Sincronizar ahora'
-                      : 'Conectar y sincronizar'}
-                  </button>
                   )}
-                </div>
-              )}
+                </section>
 
-            </div>
-          )}
+                {(calendarBatchSummary || batchUndo) && weekView === 'list' && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 bg-surface border border-border rounded-lg px-4 py-2.5 text-xs text-text-muted">
+                    {calendarBatchSummary && (
+                      <span data-testid="calendar-batch-summary" className="font-semibold text-text">
+                        {calendarBatchSummary}
+                      </span>
+                    )}
+                    {batchUndo && (
+                      <div className="flex items-center gap-2" data-testid="calendar-batch-undo">
+                        <button
+                          type="button"
+                          onClick={() => void undoLastCalendarBatch()}
+                          className="tt-btn tt-btn-secondary tt-btn-sm"
+                        >
+                          Deshacer
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {weekView === 'list' && (
+                  <>
+                    <div className="tt-wk-tools">
+                      <button
+                        type="button"
+                        onClick={() => openNewEntryModal({ date: isCurrentWeek ? todayIso : selectedWeek })}
+                        className="tt-btn tt-btn-secondary"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        Agregar horas
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleSyncNow()}
+                        disabled={isSyncing || isLoggingIn}
+                        className="tt-btn tt-btn-ghost tt-btn-sm"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
+                        {isSyncing ? 'Sincronizando…' : 'Actualizar calendario'}
+                      </button>
+                      <span className="tt-spacer" />
+                      {(primaryAction.pendingCount > 0 || primaryAction.batchReadyCount > 0) && (
+                        <span className="tt-wk-tools-meta" data-testid="week-pending-summary">
+                          {primaryAction.pendingCount} por revisar · {primaryAction.batchReadyCount}{' '}
+                          {primaryAction.batchReadyCount === 1 ? 'lista para confirmar' : 'listas para confirmar'}
+                        </span>
+                      )}
+                    </div>
+
+                    <WeekList
+                      days={weekDays}
+                      projects={projects}
+                      tasks={tasks}
+                      picks={calendarPicks}
+                      isAdmin={activeUser.role === 'Admin'}
+                      batchBusy={calendarBatchBusy}
+                      showDiscarded={showDiscardedCalendar}
+                      onToggleDiscarded={() => setShowDiscardedCalendar((v) => !v)}
+                      onPickChange={(eventId, next) =>
+                        setCalendarPicks((prev) => ({ ...prev, [eventId]: next }))
+                      }
+                      onConfirmEvent={async (evt, projectId, taskId) => {
+                        const res = await confirmCalendarSuggestion(evt.id, undefined, projectId, taskId);
+                        if (!res.success && res.error) showToast('error', res.error);
+                        else showToast('success', 'Evento registrado como entrada de tiempo.');
+                      }}
+                      onDiscardEvent={async (evt) => {
+                        const res = await discardCalendarSuggestion(evt.id);
+                        if (!res.success && res.error) showToast('error', res.error);
+                        else showToast('info', 'Evento descartado.');
+                      }}
+                      onRestoreEvent={async (evt) => {
+                        const res = await restoreCalendarSuggestion(evt.id);
+                        if (res.success) showToast('success', 'Evento recuperado.');
+                        else if (res.error) showToast('error', res.error);
+                      }}
+                      onDecideLegacy={async (evt, action) => {
+                        const res = await decideLegacyMatch(evt.id, action, evt.possiblePrevious?.entryId);
+                        if (res.success) {
+                          showToast(
+                            'success',
+                            action === 'link'
+                              ? 'La entrada quedó vinculada a este evento.'
+                              : 'Puedes registrar este evento normalmente.'
+                          );
+                        } else if (res.error) {
+                          showToast('error', res.error);
+                        }
+                      }}
+                      onCreateTaskFromEvent={async (evt) => {
+                        await createTaskFromCalendarEvent(evt);
+                      }}
+                      onConfirmDay={async (day) => {
+                        const dayEvents = day.items
+                          .filter((it): it is Extract<typeof it, { kind: 'event' }> => it.kind === 'event')
+                          .map((it) => it.event);
+                        const dayTitle = new Date(day.date + 'T12:00:00-05:00').toLocaleDateString('es-CO', {
+                          weekday: 'long',
+                          day: 'numeric',
+                          month: 'long',
+                          timeZone: 'America/Bogota',
+                        });
+                        await runCalendarBatch(dayEvents, dayTitle, 'Solo ' + dayTitle);
+                      }}
+                      onAddHoursForDate={(date) => openNewEntryModal({ date })}
+                      onEditEntry={(entry) => openEditEntryModal(entry)}
+                      onDeleteEntry={(entry) => {
+                        setConfirmDialog({
+                          title: 'Eliminar registro',
+                          description: '¿Seguro que deseas eliminar este registro de tiempo? Esta acción no se puede deshacer.',
+                          confirmLabel: 'Eliminar',
+                          variant: 'danger',
+                          onConfirm: async () => {
+                            const res = await deleteTimeEntry(entry.id);
+                            if (res.success) showToast('success', 'Registro eliminado.');
+                            else if (res.error) showToast('error', res.error);
+                          },
+                        });
+                      }}
+                      onViewOverlapEntry={(entryId) => {
+                        const entry = entries.find((e) => e.id === entryId);
+                        if (entry) openEditEntryModal(entry);
+                        else showToast('info', 'No se encontró la entrada en el rango cargado.');
+                      }}
+                      onChangeOverlapTime={(evt, projectId, taskId) => {
+                        openNewEntryModal({
+                          date: evt.date,
+                          startTime: evt.startTime,
+                          endTime: evt.endTime,
+                          note: evt.title,
+                          calendarEventId: evt.id,
+                          projectId,
+                          taskId,
+                        });
+                      }}
+                    />
+                  </>
+                )}
+              </div>
+            );
+          })()}
 
           {/* SETTINGS SUB-NAV */}
           {activeTab === 'settings' && (
@@ -2784,719 +2837,6 @@ export default function App() {
                   </table>
                 </div>
               </div>
-            </div>
-          )}
-
-          {/* TAB 5: GOOGLE CALENDAR */}
-          {activeTab === ('calendar' as NavTab) && (
-            <div className="space-y-6">
-              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between pb-3 border-b border-slate-200 gap-3">
-                <div>
-                  <h1 className="text-2xl font-bold tracking-tight text-slate-900">
-                    Calendario
-                  </h1>
-                  <p className="text-xs text-slate-500">
-                    Los eventos de tu calendario con formato{' '}
-                    <span className="font-mono font-semibold text-slate-700">
-                      [Proyecto] Tarea
-                    </span>{' '}
-                    se sugieren automáticamente para confirmar en un clic.
-                  </p>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-3">
-                  <button
-                    onClick={handleSyncNow}
-                    disabled={isSyncing || isLoggingIn || !isCalendarConnected}
-                    className="bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white px-4 py-2 rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <RefreshCw
-                      className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin' : ''}`}
-                    />
-                    {isSyncing ? 'Sincronizando...' : 'Sincronizar ahora'}
-                  </button>
-
-                  <div className="flex items-center space-x-2 bg-white border border-slate-200 px-3 py-1.5 rounded-lg">
-                    <span className="text-xs text-slate-600 font-medium">
-                      Calendario activo:
-                    </span>
-                    <button
-                      onClick={() =>
-                        setCalendarConnectedState(!isCalendarConnected)
-                      }
-                      className={`w-10 h-5 rounded-full p-0.5 transition-colors cursor-pointer ${
-                        isCalendarConnected ? 'bg-emerald-600' : 'bg-slate-300'
-                      }`}
-                    >
-                      <div
-                        data-switch-knob className={`w-4 h-4 bg-white rounded-full shadow-sm transform transition-transform ${
-                          isCalendarConnected
-                            ? 'translate-x-5'
-                            : 'translate-x-0'
-                        }`}
-                      />
-                    </button>
-                  </div>
-                </div>
-              </div>
-
-              <PeriodBanner
-                periods={store.periods}
-                lockDays={settings.lockDays}
-                isAdmin={activeUser.role === 'Admin'}
-                onRequest={(date) => setUnlockDialog({ date })}
-                onAdmin={() => setActiveTab('settings')}
-              />
-
-              {isCalendarConnected ? (
-                <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-                  {/* Left Sidebar Info */}
-                  <div className="space-y-4">
-                    <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
-                      <div>
-                        <h3 className="text-sm font-bold text-slate-900">
-                          Estado de conexión
-                        </h3>
-                        <p className="text-xs text-slate-600 mt-1">
-                          Calendar y Sheets usan los permisos de tu sesión Google
-                          (o dev-login local sin Calendar).
-                        </p>
-                        {lastCalendarSync && (
-                          <p className="text-[11px] text-slate-400 mt-1">
-                            Última sincronización:{' '}
-                            {new Date(lastCalendarSync).toLocaleString('es-CO', {
-                              timeZone: 'America/Bogota',
-                            })}
-                          </p>
-                        )}
-                      </div>
-
-                      {import.meta.env.DEV && (
-                        <button
-                          type="button"
-                          onClick={handleGoogleSignIn}
-                          disabled={isLoggingIn}
-                          className="gsi-material-button w-full"
-                        >
-                          <div className="gsi-material-button-state" />
-                          <div className="gsi-material-button-content-wrapper">
-                            <div className="gsi-material-button-icon">
-                              <GoogleGIcon />
-                            </div>
-                            <span className="gsi-material-button-contents">
-                              OAuth Google (producción)
-                            </span>
-                            <span style={{ display: 'none' }}>
-                              Conectar Google Calendar
-                            </span>
-                          </div>
-                        </button>
-                      )}
-
-                      <div className="border-t border-slate-100 pt-3 space-y-2 text-xs">
-                        <div className="flex justify-between">
-                          <span className="text-slate-500">
-                            Sugerencias pendientes:
-                          </span>
-                          <span className="font-bold text-amber-700 font-mono tabular-nums">
-                            {pendingSuggestionsCount}
-                          </span>
-                        </div>
-                        <div className="flex justify-between">
-                          <span className="text-slate-500">
-                            Confirmados:
-                          </span>
-                          <span className="font-bold text-emerald-700 font-mono tabular-nums">
-                            {
-                              calendarEvents.filter(
-                                (e) => e.status === 'confirmed'
-                              ).length
-                            }
-                          </span>
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-
-                  <MyCalendarRulesPanel projects={projects} tasks={tasks} />
-
-                  {/* Events List */}
-                  <div className="lg:col-span-2 space-y-3 tt-calendar-events">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <h3 className="text-base font-bold text-slate-900">
-                        Eventos del calendario (±7 días · América/Bogotá)
-                      </h3>
-                      <div className="flex flex-wrap items-center gap-2">
-                        <div className="tt-seg" role="tablist" aria-label="Filtrar eventos del calendario" data-testid="calendar-filter">
-                          {([
-                            ['review', 'Por revisar', calendarEvents.filter((e) => e.status !== 'confirmed' && e.status !== 'discarded').length],
-                            ['registered', 'Registrados', calendarEvents.filter((e) => e.status === 'confirmed').length],
-                            ['discarded', 'Descartados', calendarEvents.filter((e) => e.status === 'discarded').length],
-                            ['all', 'Todos', calendarEvents.length],
-                          ] as const).map(([id, label, count]) => (
-                            <button
-                              key={id}
-                              type="button"
-                              role="tab"
-                              aria-selected={calendarListFilter === id}
-                              onClick={() => {
-                                setCalendarListFilter(id);
-                                setShowDiscardedCalendar(id === 'discarded' || id === 'all');
-                              }}
-                              className={calendarListFilter === id ? 'on' : undefined}
-                            >
-                              {label}
-                              {id !== 'all' && <span className="num"> · {count}</span>}
-                            </button>
-                          ))}
-                        </div>
-                        {(calendarListFilter === 'discarded' || calendarListFilter === 'all') && discardedCalIds.length > 0 && (
-                          <button
-                            type="button"
-                            onClick={async () => {
-                              const res = await restoreAllCalendarSuggestions();
-                              if (res.success) {
-                                setShowDiscardedCalendar(false);
-                                setCalendarListFilter('review');
-                                showToast('success', 'Eventos descartados restaurados.');
-                              } else if (res.error) {
-                                showToast('error', res.error);
-                              }
-                            }}
-                            className="tt-btn tt-btn-secondary tt-btn-sm"
-                          >
-                            Restaurar todos
-                          </button>
-                        )}
-                      </div>
-                    </div>
-
-                    {(() => {
-                      const summary = calendarEmptySummary(calendarEvents, calendarRegisteredCount);
-                      if (summary.pending > 0) return null;
-                      if (summary.total > 0) {
-                        return (
-                          <div className="bg-white border border-dashed border-slate-300 rounded-xl p-8 text-center space-y-2">
-                            <p className="text-sm font-medium text-slate-700">
-                              {summary.total} {summary.total === 1 ? 'evento' : 'eventos'}: {summary.discarded}{' '}
-                              {summary.discarded === 1 ? 'descartado' : 'descartados'}, {summary.registered} ya{' '}
-                              {summary.registered === 1 ? 'registrado' : 'registrados'}
-                            </p>
-                            {summary.discarded > 0 && !showDiscardedCalendar && (
-                              <p className="text-xs text-slate-500">
-                                Usa la pestaña Descartados para restaurar los eventos que quieras registrar.
-                              </p>
-                            )}
-                          </div>
-                        );
-                      }
-                      return (
-                        <div className="bg-white border border-dashed border-slate-300 rounded-xl p-8 text-center space-y-2">
-                          <p className="text-sm font-medium text-slate-700">
-                            {lastCalendarSync
-                              ? 'No se encontraron eventos en la última sincronización.'
-                              : 'No hay eventos sincronizados todavía.'}
-                          </p>
-                          <p className="text-xs text-slate-500">
-                            Haz clic en &quot;Sincronizar ahora&quot; para traer tus eventos reales de Google Calendar.
-                          </p>
-                        </div>
-                      );
-                    })()}
-
-                    {(() => {
-                      const visible = calendarEvents.filter((e) => {
-                        if (calendarListFilter === 'all') return true;
-                        if (calendarListFilter === 'registered') return e.status === 'confirmed';
-                        if (calendarListFilter === 'discarded') return e.status === 'discarded';
-                        return e.status !== 'confirmed' && e.status !== 'discarded';
-                      });
-                      if (visible.length === 0) return null;
-                      const mondayOf = (date: string) => {
-                        const d = new Date(date + 'T12:00:00-05:00');
-                        const wd = new Intl.DateTimeFormat('en-US', {
-                          timeZone: 'America/Bogota',
-                          weekday: 'short',
-                        }).format(d);
-                        const map: Record<string, number> = { Mon: 0, Tue: 1, Wed: 2, Thu: 3, Fri: 4, Sat: 5, Sun: 6 };
-                        d.setUTCDate(d.getUTCDate() - (map[wd] ?? 0));
-                        return d.toISOString().slice(0, 10);
-                      };
-                      const dayLabel = (date: string) =>
-                        new Date(date + 'T12:00:00-05:00').toLocaleDateString('es-CO', {
-                          weekday: 'long',
-                          day: 'numeric',
-                          month: 'long',
-                          timeZone: 'America/Bogota',
-                        });
-                      const weeks = new Map<string, Map<string, CalendarEvent[]>>();
-                      for (const evt of visible) {
-                        const wk = mondayOf(evt.date);
-                        if (!weeks.has(wk)) weeks.set(wk, new Map());
-                        const days = weeks.get(wk)!;
-                        if (!days.has(evt.date)) days.set(evt.date, []);
-                        days.get(evt.date)!.push(evt);
-                      }
-                      const weekKeys = [...weeks.keys()].sort((a, b) => a.localeCompare(b));
-                      const actionable = (evt: CalendarEvent) =>
-                        evt.status === 'pending' || evt.status === 'unmatched' || evt.status === 'possible';
-                      // Events a batch confirmation can register: pending/unmatched with a project chosen.
-                      const batchReady = (evt: CalendarEvent) =>
-                        (evt.status === 'pending' || evt.status === 'unmatched') &&
-                        Boolean(calendarPicks[evt.id]?.projectId ?? evt.matchedProjectId);
-                      const bogotaTodayForCalendar = new Intl.DateTimeFormat('en-CA', {
-                        timeZone: 'America/Bogota',
-                        year: 'numeric',
-                        month: '2-digit',
-                        day: '2-digit',
-                      }).format(new Date());
-                      const shortDate = (date: string) =>
-                        new Date(date + 'T12:00:00-05:00').toLocaleDateString('es-CO', {
-                          day: 'numeric',
-                          month: 'short',
-                          timeZone: 'America/Bogota',
-                        });
-                      const addDays = (date: string, n: number) => {
-                        const d = new Date(date + 'T12:00:00Z');
-                        d.setUTCDate(d.getUTCDate() + n);
-                        return d.toISOString().slice(0, 10);
-                      };
-                      const formatDuration = (evt: CalendarEvent) => {
-                        const mins =
-                          evt.durationMinutes ??
-                          (() => {
-                            const [sh, sm] = evt.startTime.split(':').map(Number);
-                            const [eh, em] = evt.endTime.split(':').map(Number);
-                            return eh * 60 + em - (sh * 60 + sm);
-                          })();
-                        const h = Math.floor(mins / 60);
-                        const m = mins % 60;
-                        return (h ? h + ' h' : '') + (h && m ? ' ' : '') + (m ? m + ' min' : '') || '0 min';
-                      };
-
-                      return (
-                        <div className="space-y-5" data-testid="calendar-day-view">
-                          <div className="flex flex-wrap items-center justify-between gap-2 bg-white border border-slate-200 rounded-xl px-4 py-3">
-                            <div className="text-xs text-slate-600 space-y-1">
-                              {calendarBatchSummary ? (
-                                <span data-testid="calendar-batch-summary" className="font-semibold text-slate-800">
-                                  {calendarBatchSummary}
-                                </span>
-                              ) : (
-                                <span>
-                                  Cada semana tiene su propio botón <strong>Confirmar semana</strong>, que solo incluye los eventos de esa semana.
-                                  Antes de guardar verás una vista previa. Sin tarea se usa General.
-                                </span>
-                              )}
-                              {batchUndo && (
-                                <div className="flex flex-wrap items-center gap-2" data-testid="calendar-batch-undo">
-                                  <span>Se registraron {batchUndo.count} {batchUndo.count === 1 ? 'evento' : 'eventos'} en el último lote.</span>
-                                  <button
-                                    type="button"
-                                    onClick={() => void undoLastCalendarBatch()}
-                                    className="border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 px-2.5 py-1 rounded-lg text-xs font-semibold cursor-pointer"
-                                  >
-                                    Deshacer
-                                  </button>
-                                </div>
-                              )}
-                            </div>
-                          </div>
-
-                          {weekKeys.map((wk) => {
-                            const days = weeks.get(wk)!;
-                            const dayKeys = [...days.keys()].sort((a, b) => a.localeCompare(b));
-                            const weekEvents = [...days.values()].flat();
-                            const weekScope = 'Semana del ' + shortDate(wk) + ' al ' + shortDate(addDays(wk, 6));
-                            return (
-                              <section key={wk} className="tt-week" data-testid="calendar-week" data-week={wk}>
-                                <div className="tt-week-head">
-                                  <h3>
-                                    {weekScope} <span className="tt-week-range">(lunes a domingo)</span>
-                                  </h3>
-                                  <span className="tt-spacer" />
-                                  {(() => {
-                                    const n = weekEvents.filter(batchReady).length;
-                                    return (
-                                      <button
-                                        type="button"
-                                        data-testid="confirm-week"
-                                        disabled={calendarBatchBusy || !weekEvents.some(actionable)}
-                                        onClick={() => void runCalendarBatch(weekEvents, weekScope, weekScope)}
-                                        className={'tt-btn ' + (n ? 'tt-btn-primary' : 'tt-btn-secondary')}
-                                      >
-                                        Revisar y confirmar semana <span className="tt-count num">{n}</span>
-                                      </button>
-                                    );
-                                  })()}
-                                </div>
-                                <div className="tt-week-body">
-                                {dayKeys.map((day) => {
-                                  const dayEvents = [...days.get(day)!].sort((a, b) =>
-                                    a.startTime.localeCompare(b.startTime)
-                                  );
-                                  return (
-                                    <div
-                                      key={day}
-                                      className="tt-day"
-                                      data-testid="calendar-day"
-                                      data-date={day}
-                                    >
-                                      <div className={'tt-day-head' + (day === bogotaTodayForCalendar ? ' tt-day-today' : '')}>
-                                        <h4>{dayLabel(day)}</h4>
-                                        <span className="tt-spacer" />
-                                        {(() => {
-                                          const n = dayEvents.filter(batchReady).length;
-                                          return (
-                                            <button
-                                              type="button"
-                                              data-testid="confirm-day"
-                                              disabled={calendarBatchBusy || !dayEvents.some(actionable)}
-                                              onClick={() => void runCalendarBatch(dayEvents, dayLabel(day), 'Solo ' + dayLabel(day))}
-                                              className={'tt-btn tt-btn-sm ' + (n ? 'tt-btn-secondary' : 'tt-btn-secondary')}
-                                            >
-                                              Confirmar día <span className="tt-count num">{n}</span>
-                                            </button>
-                                          );
-                                        })()}
-                                      </div>
-                                      {dayEvents.map((evt) => {
-                                        const matchedProj = projects.find((p) => p.id === evt.matchedProjectId);
-                                        const matchedTsk = tasks.find((t) => t.id === evt.matchedTaskId);
-                                        const pick = calendarPicks[evt.id];
-                                        const pickedProjectId = pick?.projectId ?? evt.matchedProjectId ?? '';
-                                        const pickedTaskId = pick?.taskId ?? evt.matchedTaskId ?? '';
-                                        const editable = actionable(evt);
-                                        const projectTasks = tasks.filter((t) => t.projectId === pickedProjectId);
-                                        const registeredEntry =
-                                          evt.registered ||
-                                          (() => {
-                                            const entry = entries.find(
-                                              (e) => e.calendarEventId === evt.id && e.userId === activeUser?.id
-                                            );
-                                            if (!entry) return null;
-                                            return {
-                                              hours: Math.round((entry.durationMinutes / 60) * 100) / 100,
-                                              project: projects.find((p) => p.id === entry.projectId)?.name || '',
-                                              task: tasks.find((t) => t.id === entry.taskId)?.name || '',
-                                            };
-                                          })();
-                                        const legacyRegistered = evt.status === 'confirmed' && Boolean(evt.registered?.matchedLegacy);
-                                        const statusLabel =
-                                          evt.status === 'confirmed'
-                                            ? legacyRegistered
-                                              ? 'Registrado (registro previo)'
-                                              : 'Registrado'
-                                            : evt.status === 'possible'
-                                              ? 'Posible registro previo'
-                                            : evt.status === 'discarded'
-                                              ? 'Descartado'
-                                              : evt.status === 'locked'
-                                                ? 'Bloqueado'
-                                                : !pickedProjectId
-                                                  ? 'Sin coincidencia'
-                                                  : 'Pendiente';
-                                        const sourceLabel =
-                                          evt.matchSource === 'history'
-                                            ? 'tu historial'
-                                            : evt.matchSource === 'exact'
-                                              ? 'coincidencia exacta'
-                                              : evt.matchSource === 'admin_rule'
-                                                ? 'regla de Admin'
-                                                : evt.matchSource === 'user_rule'
-                                                  ? 'tu regla'
-                                                  : evt.matchSource === 'suggested'
-                                                    ? 'sugerido'
-                                                    : '';
-                                        const statusKind: StatusKind =
-                                          statusLabel === 'Registrado (registro previo)'
-                                            ? 'registro-previo'
-                                            : statusLabel === 'Registrado'
-                                              ? 'registrado'
-                                              : statusLabel === 'Posible registro previo'
-                                                ? 'posible'
-                                                : statusLabel === 'Descartado'
-                                                  ? 'descartado'
-                                                  : statusLabel === 'Bloqueado'
-                                                    ? 'bloqueado'
-                                                    : statusLabel === 'Sin coincidencia'
-                                                      ? 'sin-coincidencia'
-                                                      : 'pendiente';
-                                        const reviewLow = editable && evt.status !== 'possible' && evt.confidence === 'low' && Boolean(evt.matchedProjectId);
-                                        const confidenceText =
-                                          editable && evt.confidence && evt.matchedProjectId
-                                            ? (evt.confidence === 'low'
-                                                ? 'Confianza baja'
-                                                : 'Confianza ' + (evt.confidence === 'high' ? 'alta' : 'media')) +
-                                              (sourceLabel ? ' · ' + sourceLabel : '')
-                                            : editable && evt.matchedProjectId
-                                              ? 'Sugerido: ' + (matchedProj?.name || '') + (matchedTsk ? ' / ' + matchedTsk.name : ' / General')
-                                              : '';
-                                        const hasNote =
-                                          (evt.status === 'confirmed' && Boolean(registeredEntry)) ||
-                                          (evt.status === 'possible' && Boolean(evt.possiblePrevious)) ||
-                                          Boolean(evt.overlap && evt.status !== 'confirmed' && evt.status !== 'discarded') ||
-                                          evt.status === 'locked';
-
-                                        return (
-                                          <div
-                                            key={evt.id}
-                                            data-testid="calendar-event"
-                                            data-status={statusLabel}
-                                            className={'tt-ev' + (hasNote ? ' tt-ev-note-row' : '') + (evt.status === 'discarded' ? ' tt-ev-discarded' : '')}
-                                          >
-                                            <div className="tt-ev-status">
-                                              <StatusBadge kind={statusKind} />
-                                              {reviewLow && <StatusBadge kind="revisa" title="Revisa: confianza baja" />}
-                                            </div>
-                                            <div className="tt-ev-time num">
-                                              <b>{evt.startTime}–{evt.endTime}</b> · {formatDuration(evt)}
-                                            </div>
-                                            <div className="tt-ev-title">
-                                              <h5>{evt.title}</h5>
-                                              {confidenceText && <small>{confidenceText}</small>}
-                                            </div>
-                                            <div className="tt-ev-assign">
-                                              {editable && evt.status !== 'possible' && (
-                                                <>
-                                                  <ProjectSearchPicker
-                                                    projects={projects}
-                                                    value={pickedProjectId}
-                                                    onChange={(projectId) =>
-                                                      setCalendarPicks((prev) => ({
-                                                        ...prev,
-                                                        [evt.id]: { projectId, taskId: '' },
-                                                      }))
-                                                    }
-                                                  />
-                                                  <select
-                                                    aria-label={'Tarea para ' + evt.title}
-                                                    value={pickedTaskId}
-                                                    disabled={!pickedProjectId}
-                                                    onChange={(e) =>
-                                                      setCalendarPicks((prev) => ({
-                                                        ...prev,
-                                                        [evt.id]: {
-                                                          projectId: pickedProjectId,
-                                                          taskId: e.target.value,
-                                                        },
-                                                      }))
-                                                    }
-                                                    className="tt-ev-task"
-                                                  >
-                                                    <option value="">
-                                                      {pickedProjectId ? 'General' : 'Elige un proyecto primero'}
-                                                    </option>
-                                                    {projectTasks.map((t) => (
-                                                      <option key={t.id} value={t.id}>
-                                                        {t.name}
-                                                      </option>
-                                                    ))}
-                                                  </select>
-                                                </>
-                                              )}
-                                              {!editable && registeredEntry && (
-                                                <span className="tt-ev-registered">
-                                                  {registeredEntry.project}
-                                                  {registeredEntry.task ? ' / ' + registeredEntry.task : ''}
-                                                </span>
-                                              )}
-                                            </div>
-                                            <div className="tt-ev-acts">
-                                              {evt.status === 'possible' && evt.possiblePrevious && (
-                                                <>
-                                                  <button
-                                                    type="button"
-                                                    onClick={async () => {
-                                                      const res = await decideLegacyMatch(evt.id, 'link', evt.possiblePrevious?.entryId);
-                                                      if (res.success) showToast('success', 'La entrada quedó vinculada a este evento.');
-                                                      else if (res.error) showToast('error', res.error);
-                                                    }}
-                                                    className="tt-btn tt-btn-secondary tt-btn-sm"
-                                                  >
-                                                    Sí, es este
-                                                  </button>
-                                                  <button
-                                                    type="button"
-                                                    onClick={async () => {
-                                                      const res = await decideLegacyMatch(evt.id, 'register', evt.possiblePrevious?.entryId);
-                                                      if (res.success) showToast('success', 'Puedes registrar este evento normalmente.');
-                                                      else if (res.error) showToast('error', res.error);
-                                                    }}
-                                                    className="tt-btn tt-btn-primary tt-btn-sm"
-                                                  >
-                                                    No, registrar igual
-                                                  </button>
-                                                </>
-                                              )}
-                                              {editable && evt.status !== 'possible' && (
-                                                <>
-                                                  <button
-                                                    type="button"
-                                                    disabled={!pickedProjectId}
-                                                    title={!pickedProjectId ? 'Selecciona un proyecto para confirmar' : undefined}
-                                                    onClick={async () => {
-                                                      const res = await confirmCalendarSuggestion(
-                                                        evt.id,
-                                                        undefined,
-                                                        pickedProjectId,
-                                                        pickedTaskId
-                                                      );
-                                                      if (!res.success && res.error) {
-                                                        showToast('error', res.error);
-                                                      } else {
-                                                        showToast('success', 'Evento registrado como entrada de tiempo.');
-                                                      }
-                                                    }}
-                                                    className="tt-btn tt-btn-primary tt-btn-sm"
-                                                  >
-                                                    <Check className="w-3.5 h-3.5" />
-                                                    Confirmar
-                                                  </button>
-                                                  <button
-                                                    type="button"
-                                                    onClick={async () => {
-                                                      const res = await discardCalendarSuggestion(evt.id);
-                                                      if (!res.success && res.error) showToast('error', res.error);
-                                                    }}
-                                                    className="tt-btn tt-btn-ghost tt-btn-sm"
-                                                  >
-                                                    Descartar
-                                                  </button>
-                                                </>
-                                              )}
-                                              {evt.status === 'discarded' && (
-                                                <button
-                                                  type="button"
-                                                  onClick={async () => {
-                                                    const res = await restoreCalendarSuggestion(evt.id);
-                                                    if (res.success) showToast('success', 'Evento restaurado.');
-                                                    else if (res.error) showToast('error', res.error);
-                                                  }}
-                                                  className="tt-btn tt-btn-secondary tt-btn-sm"
-                                                >
-                                                  Restaurar
-                                                </button>
-                                              )}
-                                              {editable && evt.status !== 'possible' && (
-                                                <details className="tt-menu">
-                                                  <summary className="tt-btn tt-btn-ghost tt-btn-sm" aria-label={'Más acciones para ' + evt.title}>
-                                                    ⋯
-                                                  </summary>
-                                                  <div className="tt-menu-pop" role="menu">
-                                                    <button
-                                                      type="button"
-                                                      role="menuitem"
-                                                      disabled={!pickedProjectId}
-                                                      title={
-                                                        !pickedProjectId
-                                                          ? 'Selecciona un proyecto del catálogo para crear la tarea'
-                                                          : undefined
-                                                      }
-                                                      onClick={() => void createTaskFromCalendarEvent(evt)}
-                                                    >
-                                                      <CalendarPlus className="w-3.5 h-3.5" />
-                                                      Crear tarea
-                                                    </button>
-                                                  </div>
-                                                </details>
-                                              )}
-                                            </div>
-
-                                            {hasNote && (
-                                              <div className="tt-ev-notes">
-                                                {evt.status === 'confirmed' && registeredEntry && !legacyRegistered && (
-                                                  <p className="tt-note tt-note-ok" data-testid="registered-detail">
-                                                    Registrado: {registeredEntry.hours} h en{' '}
-                                                    <span className="font-semibold">{registeredEntry.project}</span>
-                                                    {registeredEntry.task ? ' / ' + registeredEntry.task : ''}
-                                                  </p>
-                                                )}
-                                                {legacyRegistered && registeredEntry && (
-                                                  <p className="tt-note tt-note-prev" data-testid="legacy-detail">
-                                                    Vinculado a un registro anterior: {registeredEntry.hours} h en{' '}
-                                                    <span className="font-semibold">{registeredEntry.project}</span>
-                                                    {registeredEntry.task ? ' / ' + registeredEntry.task : ''}. No se creó una entrada nueva.
-                                                  </p>
-                                                )}
-                                                {evt.status === 'possible' && evt.possiblePrevious && (
-                                                  <div className="tt-note tt-note-pos" data-testid="possible-previous">
-                                                    <p>
-                                                      Posible registro previo: {evt.possiblePrevious.hours} h en{' '}
-                                                      <span className="font-semibold">{evt.possiblePrevious.project}</span>
-                                                      {evt.possiblePrevious.task ? ' / ' + evt.possiblePrevious.task : ''}
-                                                      {' · '}
-                                                      {evt.possiblePrevious.startTime} - {evt.possiblePrevious.endTime}
-                                                      {evt.possiblePrevious.note ? ' · ' + evt.possiblePrevious.note : ''}
-                                                      . El proyecto y la duración no coinciden del todo. ¿Esa entrada corresponde a este evento?
-                                                    </p>
-                                                  </div>
-                                                )}
-                                                {evt.overlap && evt.status !== 'confirmed' && evt.status !== 'discarded' && (
-                                                  <p className="tt-note tt-note-warn" data-testid="overlap-detail">
-                                                    <span>
-                                                      Choca con otra entrada: <span className="font-semibold">{evt.overlap.project}</span>
-                                                      {evt.overlap.task ? ' / ' + evt.overlap.task : ''} · {evt.overlap.startTime} - {evt.overlap.endTime}
-                                                      {evt.overlap.note ? ' · ' + evt.overlap.note : ''}.
-                                                    </span>
-                                                    <button
-                                                      type="button"
-                                                      onClick={() => {
-                                                        const entry = entries.find((e) => e.id === evt.overlap?.entryId);
-                                                        if (entry) openEditEntryModal(entry);
-                                                        else showToast('info', 'La entrada está en el Historial de Horas.');
-                                                      }}
-                                                      className="tt-note-link"
-                                                    >
-                                                      Ver entrada
-                                                    </button>
-                                                  </p>
-                                                )}
-                                                {evt.status === 'locked' && (
-                                                  <p className="tt-note tt-note-lock">
-                                                    <span>Período cerrado: este evento ya no se puede registrar sin apertura del Admin.</span>
-                                                    <button
-                                                      type="button"
-                                                      onClick={() => setUnlockDialog({ date: evt.date })}
-                                                      className="tt-note-link"
-                                                    >
-                                                      Pedir apertura al Admin
-                                                    </button>
-                                                  </p>
-                                                )}
-                                              </div>
-                                            )}
-                                          </div>
-                                        );
-                                      })}
-                                    </div>
-                                  );
-                                })}
-                                </div>
-                              </section>
-                            );
-                          })}
-                        </div>
-                      );
-                    })()}
-                  </div>
-                </div>
-              ) : (
-                <div className="bg-white border border-slate-200 rounded-xl p-10 text-center max-w-xl mx-auto space-y-4">
-                  <h3 className="text-base font-bold text-slate-900">
-                    Sincronización pausada
-                  </h3>
-                  <p className="text-xs text-slate-500">
-                    Has desactivado la sincronización con Google Calendar.
-                  </p>
-                  <button
-                    onClick={() => setCalendarConnectedState(true)}
-                    className="bg-slate-900 hover:bg-slate-800 text-white px-4 py-2 rounded-lg text-xs font-semibold cursor-pointer"
-                  >
-                    Reactivar sincronización
-                  </button>
-                </div>
-              )}
             </div>
           )}
 
