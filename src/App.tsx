@@ -29,6 +29,7 @@ import {
 import { AgentsPanel } from './AgentsPanel';
 import { ThemeToggle } from './ThemeToggle';
 import { StatusBadge, type StatusKind } from './components/StatusBadge';
+import { readInitialNavigation, resolveNavigation, type NavTab, type SettingsSection, type WeekViewMode } from './data/navigation';
 import { CalendarSyncStatus } from './CalendarSyncStatus';
 import { Timesheet, TaskProgress } from './Timesheet';
 import { TaskAssignmentPanel, WeeklyGoalSettings } from './TimesheetAdmin';
@@ -292,10 +293,28 @@ export default function App() {
   >({});
 
   // UI State
-  const [activeTab, setActiveTab] = useState<
-    'week' | 'timesheet' | 'projects' | 'tasks' | 'entries' | 'calendar' | 'reports' | 'settings' | 'agents'
-  >('week');
+  const [activeTab, setActiveTabRaw] = useState<NavTab>('week');
+  const [weekView, setWeekView] = useState<WeekViewMode>('list');
+  const [settingsSection, setSettingsSection] = useState<SettingsSection>('rules');
+  const setActiveTab = useCallback(
+    (target: string) => {
+      const resolved = resolveNavigation(target, activeUser?.role === 'Admin');
+      setActiveTabRaw(resolved.tab);
+      if (resolved.weekView) setWeekView(resolved.weekView);
+      if (resolved.settingsSection) setSettingsSection(resolved.settingsSection);
+    },
+    [activeUser?.role]
+  );
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
+  useEffect(() => {
+    if (!activeUser) return;
+    const initial = readInitialNavigation(window.location.search, window.location.hash, activeUser.role === 'Admin');
+    if (initial) {
+      setActiveTabRaw(initial.tab);
+      if (initial.weekView) setWeekView(initial.weekView);
+      if (initial.settingsSection) setSettingsSection(initial.settingsSection);
+    }
+  }, [activeUser?.id, activeUser?.role]);
   const [unlockDialog, setUnlockDialog] = useState<{ date?: string } | null>(null);
   const closeUnlockDialog = useCallback(() => setUnlockDialog(null), []);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
@@ -1797,13 +1816,15 @@ export default function App() {
       {/* BODY WRAPPER */}
       <div className="flex-1 flex flex-col md:flex-row">
         {/* DESKTOP SIDEBAR NAVIGATION */}
-        <aside className="hidden md:flex flex-col w-64 bg-white border-r border-slate-200 p-5 shrink-0">
+        <aside className="hidden md:flex flex-col w-60 bg-white border-r border-slate-200 p-4 shrink-0" aria-label="Navegación principal">
           <div className="space-y-1">
             <button
+              type="button"
+              data-testid="nav-week"
               onClick={() => setActiveTab('week')}
               className={`w-full flex items-center space-x-3 px-3 py-2 rounded-lg text-sm font-medium transition-colors cursor-pointer ${
                 activeTab === 'week'
-                  ? 'bg-emerald-50 text-emerald-900'
+                  ? 'bg-emerald-50 text-emerald-900 font-semibold'
                   : 'text-slate-600 hover:bg-slate-50'
               }`}
             >
@@ -1812,32 +1833,21 @@ export default function App() {
                   activeTab === 'week' ? 'text-emerald-600' : 'text-slate-400'
                 }`}
               />
-              <span>Mi Semana</span>
+              <span>Mi semana</span>
+              {pendingSuggestionsCount > 0 && (
+                <span className="ml-auto font-mono tabular-nums text-xs font-bold text-amber-700" data-testid="nav-week-count">
+                  {pendingSuggestionsCount}
+                </span>
+              )}
             </button>
 
             <button
-              onClick={() => setActiveTab('projects')}
-              className={`w-full flex items-center space-x-3 px-3 py-2 rounded-lg text-sm font-medium transition-colors cursor-pointer ${
-                activeTab === 'projects'
-                  ? 'bg-emerald-50 text-emerald-900'
-                  : 'text-slate-600 hover:bg-slate-50'
-              }`}
-            >
-              <Briefcase
-                className={`w-4.5 h-4.5 ${
-                  activeTab === 'projects'
-                    ? 'text-emerald-600'
-                    : 'text-slate-400'
-                }`}
-              />
-              <span>Proyectos</span>
-            </button>
-
-            <button
+              type="button"
+              data-testid="nav-tasks"
               onClick={() => setActiveTab('tasks')}
               className={`w-full flex items-center space-x-3 px-3 py-2 rounded-lg text-sm font-medium transition-colors cursor-pointer ${
                 activeTab === 'tasks'
-                  ? 'bg-emerald-50 text-emerald-900'
+                  ? 'bg-emerald-50 text-emerald-900 font-semibold'
                   : 'text-slate-600 hover:bg-slate-50'
               }`}
             >
@@ -1849,126 +1859,50 @@ export default function App() {
               <span>Tareas</span>
             </button>
 
-            <button
-              onClick={() => setActiveTab('timesheet')}
-              className={`w-full flex items-center space-x-3 px-3 py-2 rounded-lg text-sm font-medium transition-colors cursor-pointer ${
-                activeTab === 'timesheet'
-                  ? 'bg-emerald-50 text-emerald-900'
-                  : 'text-slate-600 hover:bg-slate-50'
-              }`}
-            >
-              <FileText
-                className={`w-4.5 h-4.5 ${
-                  activeTab === 'timesheet'
-                    ? 'text-emerald-600'
-                    : 'text-slate-400'
-                }`}
-              />
-              <span>Hoja de horas</span>
-            </button>
+            <div className="my-3 border-t border-slate-200" role="separator" />
 
             <button
-              onClick={() => setActiveTab('entries')}
+              type="button"
+              data-testid="nav-settings"
+              onClick={() => setActiveTab('settings')}
               className={`w-full flex items-center space-x-3 px-3 py-2 rounded-lg text-sm font-medium transition-colors cursor-pointer ${
-                activeTab === 'entries'
-                  ? 'bg-emerald-50 text-emerald-900'
+                activeTab === 'settings'
+                  ? 'bg-emerald-50 text-emerald-900 font-semibold'
                   : 'text-slate-600 hover:bg-slate-50'
               }`}
             >
-              <FileText
+              <Settings
                 className={`w-4.5 h-4.5 ${
-                  activeTab === 'entries'
-                    ? 'text-emerald-600'
-                    : 'text-slate-400'
+                  activeTab === 'settings' ? 'text-emerald-600' : 'text-slate-400'
                 }`}
               />
-              <span>Historial de Horas</span>
-            </button>
-
-            <button
-              onClick={() => setActiveTab('calendar')}
-              className={`w-full flex items-center space-x-3 px-3 py-2 rounded-lg text-sm font-medium transition-colors relative cursor-pointer ${
-                activeTab === 'calendar'
-                  ? 'bg-emerald-50 text-emerald-900'
-                  : 'text-slate-600 hover:bg-slate-50'
-              }`}
-            >
-              <Calendar
-                className={`w-4.5 h-4.5 ${
-                  activeTab === 'calendar'
-                    ? 'text-emerald-600'
-                    : 'text-slate-400'
-                }`}
-              />
-              <span>Calendario</span>
-              {pendingSuggestionsCount > 0 && (
-                <span className="ml-auto font-mono tabular-nums text-xs font-bold text-amber-700">
-                  {pendingSuggestionsCount}
+              <span>Configuración</span>
+              {activeUser.role === 'Admin' && (store.periods.data?.pendingCount || 0) > 0 && (
+                <span className="ml-auto rounded-full bg-amber-400 text-slate-950 px-1.5 text-xs font-bold">
+                  {store.periods.data?.pendingCount}
+                  <span className="sr-only"> solicitudes de apertura pendientes</span>
                 </span>
               )}
             </button>
 
-            <button
-              onClick={() => setActiveTab('agents')}
-              className={`w-full flex items-center space-x-3 px-3 py-2 rounded-lg text-sm font-medium transition-colors cursor-pointer ${
-                activeTab === 'agents'
-                  ? 'bg-emerald-50 text-emerald-900'
-                  : 'text-slate-600 hover:bg-slate-50'
-              }`}
-            >
-              <span>Agentes / MCP</span>
-            </button>
-
             {activeUser.role === 'Admin' && (
-              <>
-                <div className="pt-4 pb-1">
-                  <p className="text-[11px] font-semibold text-slate-400 px-3">
-                    Administración
-                  </p>
-                </div>
-
-                <button
-                  onClick={() => setActiveTab('reports')}
-                  className={`w-full flex items-center space-x-3 px-3 py-2 rounded-lg text-sm font-medium transition-colors cursor-pointer ${
-                    activeTab === 'reports'
-                      ? 'bg-emerald-50 text-emerald-900'
-                      : 'text-slate-600 hover:bg-slate-50'
+              <button
+                type="button"
+                data-testid="nav-reports"
+                onClick={() => setActiveTab('reports')}
+                className={`w-full flex items-center space-x-3 px-3 py-2 rounded-lg text-sm font-medium transition-colors cursor-pointer ${
+                  activeTab === 'reports'
+                    ? 'bg-emerald-50 text-emerald-900 font-semibold'
+                    : 'text-slate-600 hover:bg-slate-50'
+                }`}
+              >
+                <TrendingUp
+                  className={`w-4.5 h-4.5 ${
+                    activeTab === 'reports' ? 'text-emerald-600' : 'text-slate-400'
                   }`}
-                >
-                  <TrendingUp
-                    className={`w-4.5 h-4.5 ${
-                      activeTab === 'reports'
-                        ? 'text-emerald-600'
-                        : 'text-slate-400'
-                    }`}
-                  />
-                  <span>Reportes</span>
-                </button>
-
-                <button
-                  onClick={() => setActiveTab('settings')}
-                  className={`w-full flex items-center space-x-3 px-3 py-2 rounded-lg text-sm font-medium transition-colors cursor-pointer ${
-                    activeTab === 'settings'
-                      ? 'bg-emerald-50 text-emerald-900'
-                      : 'text-slate-600 hover:bg-slate-50'
-                  }`}
-                >
-                  <Settings
-                    className={`w-4.5 h-4.5 ${
-                      activeTab === 'settings'
-                        ? 'text-emerald-600'
-                        : 'text-slate-400'
-                    }`}
-                  />
-                  <span>Configuración</span>
-                  {(store.periods.data?.pendingCount || 0) > 0 && (
-                    <span className="rounded-full bg-amber-400 text-slate-950 px-1.5 text-xs font-bold">
-                      {store.periods.data?.pendingCount}
-                      <span className="sr-only"> solicitudes de apertura pendientes</span>
-                    </span>
-                  )}
-                </button>
-              </>
+                />
+                <span>Reportes del equipo</span>
+              </button>
             )}
           </div>
 
@@ -2017,7 +1951,7 @@ export default function App() {
           )}
 
           {/* TAB 1: MI SEMANA */}
-          {activeTab === 'week' && (
+          {activeTab === 'week' && weekView === 'list' && (
             <div className="space-y-6">
               <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between pb-3 border-b border-slate-200 gap-3">
                 <div>
@@ -2202,8 +2136,44 @@ export default function App() {
             </div>
           )}
 
+          {/* SETTINGS SUB-NAV */}
+          {activeTab === 'settings' && (
+            <div className="mb-4 space-y-3" data-testid="settings-shell">
+              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between pb-3 border-b border-slate-200 gap-2">
+                <div>
+                  <h1 className="text-xl font-bold tracking-tight text-slate-900">Configuración</h1>
+                  <p className="text-xs text-slate-500">Reglas de calendario, proyectos, integraciones y preferencias.</p>
+                </div>
+              </div>
+              <div className="tt-seg" role="tablist" aria-label="Secciones de configuración">
+                {([
+                  ['rules', 'Mis reglas'],
+                  ['projects', 'Proyectos'],
+                  ['agents', 'Agentes / MCP'],
+                  ...(activeUser.role === 'Admin' ? ([['team', 'Equipo y cierre']] as const) : []),
+                ] as const).map(([id, label]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    role="tab"
+                    aria-selected={settingsSection === id}
+                    onClick={() => setSettingsSection(id)}
+                    className={settingsSection === id ? 'on' : undefined}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              {settingsSection === 'rules' && (
+                <div className="space-y-4">
+                  <MyCalendarRulesPanel projects={projects} tasks={tasks} />
+                </div>
+              )}
+            </div>
+          )}
+
           {/* TAB 2: PROYECTOS */}
-          {activeTab === 'projects' && (
+          {activeTab === 'settings' && settingsSection === 'projects' && (
             <div className="space-y-6">
               <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between pb-3 border-b border-slate-200 gap-3">
                 <div>
@@ -2636,7 +2606,7 @@ export default function App() {
             </div>
           )}
 
-          {activeTab === 'timesheet' && (
+          {activeTab === 'week' && weekView === 'timesheet' && (
             <Timesheet
               activeUser={activeUser}
               users={users}
@@ -2648,7 +2618,7 @@ export default function App() {
           )}
 
           {/* TAB 4: HISTORIAL DE HORAS */}
-          {activeTab === 'entries' && (
+          {activeTab === ('entries' as NavTab) && (
             <div className="space-y-6">
               <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between pb-3 border-b border-slate-200 gap-3">
                 <div>
@@ -2818,7 +2788,7 @@ export default function App() {
           )}
 
           {/* TAB 5: GOOGLE CALENDAR */}
-          {activeTab === 'calendar' && (
+          {activeTab === ('calendar' as NavTab) && (
             <div className="space-y-6">
               <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between pb-3 border-b border-slate-200 gap-3">
                 <div>
@@ -3845,10 +3815,10 @@ export default function App() {
             </div>
           )}
 
-          {activeTab === 'agents' && <AgentsPanel />}
+          {activeTab === 'settings' && settingsSection === 'agents' && <AgentsPanel />}
 
           {/* TAB 7: CONFIGURACIÓN (ADMIN ONLY) */}
-          {activeTab === 'settings' && activeUser.role === 'Admin' && (
+          {activeTab === 'settings' && settingsSection === 'team' && activeUser.role === 'Admin' && (
             <div className="space-y-6 max-w-2xl">
               <div className="pb-3 border-b border-slate-200">
                 <h1 className="text-2xl font-bold tracking-tight text-slate-900">
@@ -4102,60 +4072,43 @@ export default function App() {
       </div>
 
       {/* MOBILE BOTTOM NAVIGATION BAR */}
-      <nav className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white border-t border-slate-200 px-3 py-2 flex items-center justify-around text-slate-600">
+      <nav className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white border-t border-slate-200 px-3 py-2 flex items-center justify-around text-slate-600" aria-label="Navegación móvil">
         <button
+          type="button"
           onClick={() => setActiveTab('week')}
-          className={`flex flex-col items-center space-y-0.5 ${
+          className={`flex flex-col items-center space-y-0.5 relative cursor-pointer ${
             activeTab === 'week' ? 'text-emerald-600' : 'text-slate-400'
           }`}
         >
           <Clock className="w-5 h-5" />
-          <span className="text-[10px] font-medium">Mi Semana</span>
-        </button>
-
-        <button
-          onClick={() => setActiveTab('projects')}
-          className={`flex flex-col items-center space-y-0.5 ${
-            activeTab === 'projects' ? 'text-emerald-600' : 'text-slate-400'
-          }`}
-        >
-          <Briefcase className="w-5 h-5" />
-          <span className="text-[10px] font-medium">Proyectos</span>
-        </button>
-
-        <button
-          onClick={() => setActiveTab('tasks')}
-          className={`flex flex-col items-center space-y-0.5 ${
-            activeTab === 'tasks' ? 'text-emerald-600' : 'text-slate-400'
-          }`}
-        >
-          <CheckSquare className="w-5 h-5" />
-          <span className="text-[10px] font-medium">Tareas</span>
-        </button>
-
-        <button
-          onClick={() => setActiveTab('calendar')}
-          className={`flex flex-col items-center space-y-0.5 relative ${
-            activeTab === 'calendar' ? 'text-emerald-600' : 'text-slate-400'
-          }`}
-        >
-          <Calendar className="w-5 h-5" />
-          <span className="text-[10px] font-medium">Calendario</span>
+          <span className="text-[11px] font-medium">Mi semana</span>
           {pendingSuggestionsCount > 0 && (
-            <span className="absolute -top-1 -right-1.5 bg-red-500 text-white text-[9px] px-1 rounded-full font-bold">
+            <span className="absolute -top-1 -right-2 bg-red-500 text-white text-[11px] px-1 rounded-full font-bold leading-4">
               {pendingSuggestionsCount}
             </span>
           )}
         </button>
 
         <button
+          type="button"
+          onClick={() => setActiveTab('tasks')}
+          className={`flex flex-col items-center space-y-0.5 cursor-pointer ${
+            activeTab === 'tasks' ? 'text-emerald-600' : 'text-slate-400'
+          }`}
+        >
+          <CheckSquare className="w-5 h-5" />
+          <span className="text-[11px] font-medium">Tareas</span>
+        </button>
+
+        <button
+          type="button"
           onClick={() => setIsMobileMenuOpen(!isMobileMenuOpen)}
-          className={`flex flex-col items-center space-y-0.5 ${
-            isMobileMenuOpen ? 'text-emerald-600' : 'text-slate-400'
+          className={`flex flex-col items-center space-y-0.5 cursor-pointer ${
+            isMobileMenuOpen || activeTab === 'settings' || activeTab === 'reports' ? 'text-emerald-600' : 'text-slate-400'
           }`}
         >
           <Menu className="w-5 h-5" />
-          <span className="text-[10px] font-medium">Más</span>
+          <span className="text-[11px] font-medium">Más</span>
         </button>
       </nav>
 
@@ -4170,76 +4123,47 @@ export default function App() {
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex justify-between items-center pb-3 border-b border-slate-100">
-              <span className="text-sm font-bold text-slate-900">Menú</span>
-              <button onClick={() => setIsMobileMenuOpen(false)}>
+              <span className="text-sm font-bold text-slate-900">Más</span>
+              <button type="button" onClick={() => setIsMobileMenuOpen(false)} aria-label="Cerrar menú">
                 <X className="w-5 h-5 text-slate-400" />
               </button>
             </div>
 
             <div className="space-y-1">
               <button
+                type="button"
                 onClick={() => {
-                  setActiveTab('agents');
+                  setActiveTab('settings');
                   setIsMobileMenuOpen(false);
                 }}
-                className="w-full text-left px-3 py-2 rounded-md text-sm font-medium flex items-center space-x-2 text-slate-700 hover:bg-slate-50"
+                className="w-full text-left px-3 py-2 rounded-md text-sm font-medium flex items-center space-x-2 text-slate-700 hover:bg-slate-50 cursor-pointer"
               >
-                <span>Agentes / MCP</span>
-              </button>
-
-              <button
-                onClick={() => {
-                  setActiveTab('timesheet');
-                  setIsMobileMenuOpen(false);
-                }}
-                className="w-full text-left px-3 py-2 rounded-md text-sm font-medium flex items-center space-x-2 text-slate-700 hover:bg-slate-50"
-              >
-                <FileText className="w-4 h-4" />
-                <span>Hoja de horas</span>
-              </button>
-
-              <button
-                onClick={() => {
-                  setActiveTab('entries');
-                  setIsMobileMenuOpen(false);
-                }}
-                className="w-full text-left px-3 py-2 rounded-md text-sm font-medium flex items-center space-x-2 text-slate-700 hover:bg-slate-50"
-              >
-                <FileText className="w-4 h-4" />
-                <span>Historial de Horas</span>
+                <Settings className="w-4 h-4" />
+                <span>Configuración</span>
+                {activeUser.role === 'Admin' && (store.periods.data?.pendingCount || 0) > 0 && (
+                  <span className="ml-auto rounded-full bg-amber-400 text-slate-950 px-1.5 text-xs font-bold">
+                    {store.periods.data?.pendingCount}
+                  </span>
+                )}
               </button>
 
               {activeUser.role === 'Admin' && (
-                <>
-                  <button
-                    onClick={() => {
-                      setActiveTab('reports');
-                      setIsMobileMenuOpen(false);
-                    }}
-                    className="w-full text-left px-3 py-2 rounded-md text-sm font-medium flex items-center space-x-2 text-slate-700 hover:bg-slate-50"
-                  >
-                    <TrendingUp className="w-4 h-4" />
-                    <span>Reportes</span>
-                  </button>
-
-                  <button
-                    onClick={() => {
-                      setActiveTab('settings');
-                      setIsMobileMenuOpen(false);
-                    }}
-                    className="w-full text-left px-3 py-2 rounded-md text-sm font-medium flex items-center space-x-2 text-slate-700 hover:bg-slate-50"
-                  >
-                    <Settings className="w-4 h-4" />
-                    <span>Configuración</span>
-                    {(store.periods.data?.pendingCount || 0) > 0 && (
-                      <span className="rounded-full bg-amber-400 text-slate-950 px-1.5 text-xs font-bold">
-                        {store.periods.data?.pendingCount}
-                        <span className="sr-only"> solicitudes de apertura pendientes</span>
-                      </span>
-                    )}
-                  </button>
-                </>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveTab('reports');
+                    setIsMobileMenuOpen(false);
+                  }}
+                  className="w-full text-left px-3 py-2 rounded-md text-sm font-medium flex items-center space-x-2 text-slate-700 hover:bg-slate-50 cursor-pointer"
+                >
+                  <TrendingUp className="w-4 h-4" />
+                  <span>Reportes del equipo</span>
+                </button>
               )}
+
+              <div className="pt-2 px-3">
+                <ThemeToggle />
+              </div>
             </div>
 
             <div className="mt-auto pt-3 border-t border-slate-100 text-xs text-slate-500 space-y-2">
@@ -4248,11 +4172,12 @@ export default function App() {
                 <p className="truncate">{activeUser.email}</p>
               </div>
               <button
+                type="button"
                 onClick={handleLogout}
-                className="w-full bg-slate-100 hover:bg-slate-200 text-slate-800 py-2 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5"
+                className="w-full bg-slate-100 hover:bg-slate-200 text-slate-800 py-2 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
               >
                 <LogOut className="w-3.5 h-3.5" />
-                Cerrar sesión
+                <span>Cerrar sesión</span>
               </button>
             </div>
           </div>
