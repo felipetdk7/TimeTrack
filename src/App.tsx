@@ -2300,6 +2300,7 @@ export default function App() {
                   ['rules', 'Mis reglas'],
                   ['projects', 'Proyectos'],
                   ['agents', 'Agentes / MCP'],
+                  ['theme', 'Preferencias'],
                   ...(activeUser.role === 'Admin' ? ([['team', 'Equipo y cierre']] as const) : []),
                 ] as const).map(([id, label]) => (
                   <button
@@ -2317,6 +2318,53 @@ export default function App() {
               {settingsSection === 'rules' && (
                 <div className="space-y-4">
                   <MyCalendarRulesPanel projects={projects} tasks={tasks} />
+                </div>
+              )}
+              {settingsSection === 'theme' && (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4" data-testid="settings-preferences">
+                  <section className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
+                    <div>
+                      <h2 className="text-sm font-bold text-slate-900">Google Calendar</h2>
+                      <p className="text-xs text-slate-500 mt-0.5">
+                        {isCalendarConnected
+                          ? 'Conectado. Tus reuniones aparecen en Mi semana listas para confirmar.'
+                          : 'Conecta tu calendario para traer reuniones y convertirlas en horas con un clic.'}
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {isCalendarConnected ? (
+                        <button
+                          type="button"
+                          onClick={() => void handleSyncNow()}
+                          disabled={isSyncing}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
+                        >
+                          <RefreshCw className={'w-3.5 h-3.5 ' + (isSyncing ? 'animate-spin' : '')} />
+                          {isSyncing ? 'Actualizando…' : 'Actualizar calendario'}
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={connectGoogleCalendar}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-semibold cursor-pointer"
+                        >
+                          <Calendar className="w-3.5 h-3.5" />
+                          Conectar Google Calendar
+                        </button>
+                      )}
+                    </div>
+                  </section>
+                  <section className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
+                    <div>
+                      <h2 className="text-sm font-bold text-slate-900">Apariencia</h2>
+                      <p className="text-xs text-slate-500 mt-0.5">
+                        Elige tema claro, oscuro o automático según tu dispositivo.
+                      </p>
+                    </div>
+                    <div>
+                      <ThemeToggle />
+                    </div>
+                  </section>
                 </div>
               )}
             </div>
