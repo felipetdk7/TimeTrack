@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import {
   Clock,
   Calendar,
@@ -33,6 +33,7 @@ import { AgentsPanel } from './AgentsPanel';
 import { ThemeToggle } from './ThemeToggle';
 import { WeekList } from './components/WeekList';
 import { buildWeekDays, formatHoursEs, getPrimaryActionState } from './data/weekList';
+import { clearUndoneBatchBanner, isBatchBannerStorageKey, loadBatchBanner, saveBatchBanner } from './data/batchUndo';
 import { mondayOfWeek } from './data/timesheet';
 import { formatRange, shiftDate } from './data/periods';
 import { readInitialNavigation, resolveNavigation, type NavTab, type SettingsSection, type WeekViewMode } from './data/navigation';
@@ -313,6 +314,28 @@ export default function App() {
     result: CalendarConfirmBatchResult;
   } | null>(null);
   const [batchUndo, setBatchUndo] = useState<{ batchId: string; count: number } | null>(null);
+  const [undoBusy, setUndoBusy] = useState(false);
+  const undoInFlight = useRef(false);
+  const batchUserId = activeUser?.id;
+
+  useEffect(() => {
+    if (!batchUserId) {
+      setBatchUndo(null);
+      setCalendarBatchSummary('');
+      return;
+    }
+    const restore = () => {
+      const saved = loadBatchBanner(batchUserId);
+      setBatchUndo(saved ? { batchId: saved.batchId, count: saved.count } : null);
+      setCalendarBatchSummary(saved ? saved.summary : '');
+    };
+    restore();
+    const onStorage = (e: StorageEvent) => {
+      if (isBatchBannerStorageKey(batchUserId, e.key)) restore();
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, [batchUserId]);
   const [includeLowConfidence, setIncludeLowConfidence] = useState<Record<string, boolean>>({});
   const [calendarNotice, setCalendarNotice] = useState<{
     type: 'error' | 'success' | 'info';
@@ -1163,10 +1186,13 @@ export default function App() {
         showToast('error', res.error || 'No se pudieron confirmar los eventos.');
         return;
       }
-      setCalendarBatchSummary(batchPreview.label + ': ' + res.result.summary);
+      const summary = batchPreview.label + ': ' + res.result.summary;
       showToast('success', res.result.summary);
       const count = res.result.results.filter((r) => r.result === 'registered').length;
-      setBatchUndo(res.result.batchId && count > 0 ? { batchId: res.result.batchId, count } : null);
+      const undo = res.result.batchId && count > 0 ? { batchId: res.result.batchId, count } : null;
+      const visible = activeUser ? saveBatchBanner(activeUser.id, undo ? { ...undo, summary } : null) : true;
+      setCalendarBatchSummary(visible ? summary : '');
+      setBatchUndo(visible ? undo : null);
       setBatchPreview(null);
     } finally {
       setCalendarBatchBusy(false);
@@ -1174,16 +1200,30 @@ export default function App() {
   };
 
   const undoLastCalendarBatch = async () => {
-    if (!batchUndo) return;
-    const res = await undoCalendarBatch(batchUndo.batchId);
-    if (!res.success) {
-      showToast('error', res.error || 'No se pudo deshacer el lote.');
-      return;
+    if (!batchUndo || !activeUser || undoInFlight.current) return;
+    const batchId = batchUndo.batchId;
+    const userId = activeUser.id;
+    undoInFlight.current = true;
+    setUndoBusy(true);
+    try {
+      const res = await undoCalendarBatch(batchId);
+      if (!res.success && !res.alreadyUndone) {
+        showToast('error', res.error || 'No se pudo deshacer el lote.');
+        return;
+      }
+      clearUndoneBatchBanner(userId, batchId);
+      setBatchUndo(null);
+      setCalendarBatchSummary('');
+      if (res.alreadyUndone) {
+        showToast('info', 'Ese lote ya se deshizo');
+      } else {
+        const locked = res.locked ? ' ' + res.locked + ' en período cerrado se conservaron.' : '';
+        showToast('success', 'Se deshizo el lote: se ' + ((res.removed || 0) === 1 ? 'eliminó 1 registro.' : 'eliminaron ' + (res.removed || 0) + ' registros.') + locked);
+      }
+    } finally {
+      undoInFlight.current = false;
+      setUndoBusy(false);
     }
-    setBatchUndo(null);
-    const locked = res.locked ? ' ' + res.locked + ' en período cerrado se conservaron.' : '';
-    setCalendarBatchSummary('Lote deshecho: se eliminaron ' + (res.removed || 0) + ' registros.' + locked);
-    showToast('success', 'Se deshizo el lote.');
   };
 
   const createTaskFromCalendarEvent = async (evt: CalendarEvent) => {
@@ -1608,7 +1648,7 @@ export default function App() {
     <div className="min-h-screen bg-slate-50 flex flex-col font-sans">
       {/* GLOBAL TOAST BANNER */}
       {toast && (
-        <div role={toast.type === 'error' ? 'alert' : 'status'} className="fixed bottom-16 md:bottom-5 right-4 z-50 max-w-sm">
+        <div role={toast.type === 'error' ? 'alert' : 'status'} data-testid="app-toast" className="tt-toast fixed bottom-16 md:bottom-5 right-4 z-50 max-w-sm">
           <div
             className={`px-4 py-3 rounded-xl shadow-lg border text-xs font-medium flex items-center justify-between gap-3 ${
               toast.type === 'error'
@@ -1862,7 +1902,7 @@ export default function App() {
         </aside>
 
         {/* MAIN DISPLAY CONTENT AREA */}
-        <main className="flex-1 p-4 sm:p-6 lg:p-8 overflow-y-auto max-w-7xl mx-auto w-full pb-20 md:pb-8">
+        <main className="tt-main flex-1 p-4 sm:p-6 lg:p-8 overflow-y-auto max-w-7xl mx-auto w-full pb-20 md:pb-8">
           {calendarNotice && (
             <div
               role="status"
@@ -2213,6 +2253,7 @@ export default function App() {
                       <div className="flex items-center gap-2" data-testid="calendar-batch-undo">
                         <button
                           type="button"
+                          disabled={undoBusy}
                           onClick={() => void undoLastCalendarBatch()}
                           className="tt-btn tt-btn-secondary tt-btn-sm"
                         >

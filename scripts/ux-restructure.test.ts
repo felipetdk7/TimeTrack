@@ -1,3 +1,4 @@
+import { clearUndoneBatchBanner, loadBatchBanner, saveBatchBanner } from '../src/data/batchUndo';
 import assert from 'node:assert/strict';
 import { buildWeekDays, getPrimaryActionState, isBatchReady, isPendingReview } from '../src/data/weekList';
 import { readInitialNavigation, resolveNavigation } from '../src/data/navigation';
@@ -148,6 +149,35 @@ test('legacy routes and URLs redirect cleanly for Employee and Admin', () => {
   assert.deepEqual(readInitialNavigation('?tab=timesheet', '', false), { tab: 'week', weekView: 'timesheet' });
   assert.deepEqual(readInitialNavigation('', '#projects', false), { tab: 'settings', settingsSection: 'projects' });
   assert.equal(readInitialNavigation('', '', false), null);
+});
+
+test('undone batch banner stays cleared after reload and is scoped to its user', () => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  const data = new Map<string, string>();
+  const storage = {
+    getItem: (k: string) => data.get(k) ?? null,
+    setItem: (k: string, v: string) => { data.set(k, String(v)); },
+    removeItem: (k: string) => { data.delete(k); },
+  };
+  Object.defineProperty(globalThis, 'localStorage', { value: storage, configurable: true });
+  try {
+    const banner = { batchId: 'batch-1', count: 2, summary: 'Se registraron 2 eventos.' };
+    assert.equal(saveBatchBanner('u1', banner), true);
+    assert.equal(loadBatchBanner('u1')?.batchId, 'batch-1');
+    assert.equal(loadBatchBanner('u2'), null);
+    const stale = data.get('tt_batch_banner:u1')!;
+    clearUndoneBatchBanner('u1', 'batch-1');
+    assert.equal(loadBatchBanner('u1'), null);
+    data.set('tt_batch_banner:u1', stale);
+    assert.equal(loadBatchBanner('u1'), null);
+    assert.equal(saveBatchBanner('u1', banner), false);
+    assert.equal(saveBatchBanner('u1', { ...banner, batchId: 'batch-2' }), true);
+    clearUndoneBatchBanner('u1', 'batch-1');
+    assert.equal(loadBatchBanner('u1')?.batchId, 'batch-2');
+  } finally {
+    if (previous) Object.defineProperty(globalThis, 'localStorage', previous);
+    else Reflect.deleteProperty(globalThis, 'localStorage');
+  }
 });
 
 console.log(passed + ' restructure tests passed.');

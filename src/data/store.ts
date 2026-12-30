@@ -777,14 +777,24 @@ export const useTimeTrackStore = () => {
 
   const undoCalendarBatch = async (
     batchId: string
-  ): Promise<{ success: boolean; error?: string; removed?: number; locked?: number }> => {
+  ): Promise<{ success: boolean; alreadyUndone?: boolean; error?: string; removed?: number; locked?: number }> => {
     const generation = calendarGeneration.current;
     try {
       const res = await api.undoCalendarBatch(batchId);
       await refreshFromServer().catch(() => undefined);
       await refreshCalendarState(generation);
+      if (res.alreadyUndone || res.status === 'already_undone') return { success: false, alreadyUndone: true };
       return { success: true, removed: res.removed, locked: res.locked };
     } catch (e) {
+      if (
+        e instanceof ApiError &&
+        (e.status === 404 ||
+          (e.status === 409 && /ya se deshizo|already[_ ]undone/i.test(e.message)))
+      ) {
+        await refreshFromServer().catch(() => undefined);
+        await refreshCalendarState(generation);
+        return { success: false, alreadyUndone: true };
+      }
       return { success: false, error: e instanceof ApiError ? e.message : 'No se pudo deshacer el lote.' };
     }
   };

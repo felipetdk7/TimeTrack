@@ -312,7 +312,7 @@ export const api = {
       body: JSON.stringify({ events, dryRun: options.dryRun === true, label: options.label || '' }),
     }),
   undoCalendarBatch: (batchId: string) =>
-    apiFetch<{ ok: boolean; removed: number; locked: number }>(
+    apiFetch<{ ok: boolean; removed: number; locked: number; alreadyUndone?: boolean; status?: string }>(
       '/api/calendar/confirm-batch/' + encodeURIComponent(batchId) + '/undo',
       { method: 'POST', body: JSON.stringify({}) }
     ),

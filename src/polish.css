@@ -873,3 +873,23 @@ html.dark .bg-emerald-700 {
 .tt-onb h2 { margin: 0; font-size: 17px; font-weight: 700; color: var(--text); letter-spacing: -0.01em; }
 .tt-onb p { margin: 0; font-size: 13px; color: var(--text-muted); line-height: 1.5; max-width: 62ch; }
 .tt-onb-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+
+/* Mobile: keep the list and notifications above the fixed action bar and navigation. */
+@media (max-width: 767px) {
+  main.tt-main {
+    padding-bottom: calc(80px + env(safe-area-inset-bottom, 0px));
+    scroll-padding-bottom: 144px;
+  }
+  body:has(.tt-mbar) main.tt-main {
+    padding-bottom: calc(144px + env(safe-area-inset-bottom, 0px));
+  }
+  .tt-toast {
+    bottom: calc(72px + env(safe-area-inset-bottom, 0px));
+    left: 16px;
+    right: 16px;
+    max-width: none;
+  }
+  body:has(.tt-mbar) .tt-toast {
+    bottom: calc(128px + env(safe-area-inset-bottom, 0px));
+  }
+}
