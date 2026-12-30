@@ -41,6 +41,7 @@ import { Timesheet, TaskProgress } from './Timesheet';
 import { TaskAssignmentPanel, WeeklyGoalSettings } from './TimesheetAdmin';
 import { HeaderTimerSwitch, useTaskHours } from './HeaderTimer';
 import { AdminUnlockPanel, PeriodBanner, PeriodHeaderHint, UnlockRequestDialog } from './PeriodPanels';
+import { formatExpiry } from './data/periods';
 import { AdminPrefixRulesPanel, MyCalendarRulesPanel } from './CalendarRulesPanels';
 import { describeCalendarSync } from './data/calendarSync';
 import { KanbanBoard, sortTasksByPosition } from './Kanban';
@@ -1970,16 +1971,70 @@ export default function App() {
                   </div>
                 </div>
 
-                <PeriodBanner
-                  periods={store.periods}
-                  lockDays={settings.lockDays}
-                  isAdmin={activeUser.role === 'Admin'}
-                  onRequest={(date) => setUnlockDialog({ date })}
-                  onAdmin={() => {
-                    setSettingsSection('team');
-                    setActiveTab('settings');
-                  }}
-                />
+                {(() => {
+                  const weekEndDate = weekDays[weekDays.length - 1]?.date || selectedWeek;
+                  const allWeekLocked = activeUser.role !== 'Admin' && settings.lockDays > 0 && weekDays.every((d) => d.locked);
+                  const weekPendingReq = (store.periods.data?.requests || []).find(
+                    (r) =>
+                      r.userId === activeUser.id &&
+                      r.status === 'pending' &&
+                      r.startDate <= weekEndDate &&
+                      r.endDate >= selectedWeek
+                  );
+                  const weekActiveUnlock = (store.periods.unlocks || []).find(
+                    (u) =>
+                      u.expiresAt &&
+                      u.expiresAt > store.periods.now &&
+                      u.startDate <= weekEndDate &&
+                      u.endDate >= selectedWeek
+                  );
+                  if (allWeekLocked) {
+                    return (
+                      <div className="tt-banner err" data-testid="closed-week-banner" role="status">
+                        <Lock className="w-4 h-4 shrink-0" />
+                        <p>
+                          {weekPendingReq ? (
+                            <>
+                              <b>Apertura pedida</b> · Pendiente de aprobación del Admin ({formatRange(weekPendingReq.startDate, weekPendingReq.endDate)}).
+                            </>
+                          ) : (
+                            <>
+                              <b>Semana cerrada.</b> Del {formatRange(selectedWeek, weekEndDate)} ya no se pueden cambiar las horas. Si falta algo, pide que te la abran.
+                            </>
+                          )}
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => setUnlockDialog({ date: selectedWeek })}
+                          className="px-3 py-1.5 rounded-lg border border-current text-xs font-semibold cursor-pointer bg-transparent shrink-0"
+                        >
+                          {weekPendingReq ? 'Ver solicitud' : 'Pedir apertura'}
+                        </button>
+                      </div>
+                    );
+                  }
+                  if (weekActiveUnlock && activeUser.role !== 'Admin') {
+                    return (
+                      <div className="tt-banner ok" data-testid="active-unlock-banner" role="status">
+                        <p>
+                          <b>Abierto hasta {formatExpiry(new Date(weekActiveUnlock.expiresAt).toISOString())}</b> por el Admin ({formatRange(weekActiveUnlock.startDate, weekActiveUnlock.endDate)}).
+                        </p>
+                      </div>
+                    );
+                  }
+                  return (
+                    <PeriodBanner
+                      periods={store.periods}
+                      lockDays={settings.lockDays}
+                      isAdmin={activeUser.role === 'Admin'}
+                      onRequest={(date) => setUnlockDialog({ date })}
+                      onAdmin={() => {
+                        setSettingsSection('team');
+                        setActiveTab('settings');
+                      }}
+                    />
+                  );
+                })()}
 
                 <section className="tt-wk-summary" data-testid="week-summary">
                   <div className="tt-wk-tot">
