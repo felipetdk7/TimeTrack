@@ -2114,6 +2114,31 @@ export default function App() {
                 </div>
               </div>
 
+              {isCalendarConnected && pendingSuggestionsCount > 0 && (
+                <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                  <div className="flex items-start gap-3">
+                    <span className="bg-emerald-100 p-2 rounded-lg text-emerald-800 shrink-0">
+                      <Calendar className="w-5 h-5" />
+                    </span>
+                    <div>
+                      <h4 className="text-sm font-semibold text-emerald-950">
+                        Sugerencias de Google Calendar disponibles
+                      </h4>
+                      <p className="text-xs text-emerald-800 mt-0.5">
+                        Tienes {pendingSuggestionsCount} evento(s) que coinciden
+                        con tus proyectos y tareas listos para confirmar en un clic.
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    onClick={() => setActiveTab('calendar')}
+                    className="bg-emerald-600 hover:bg-emerald-700 text-white px-3.5 py-2 rounded-lg text-xs font-semibold whitespace-nowrap self-start sm:self-center transition-colors cursor-pointer"
+                  >
+                    Revisar y confirmar ({pendingSuggestionsCount})
+                  </button>
+                </div>
+              )}
+
               {/* Calendar Connection / Suggestions Banner */}
               {!isCalendarConnected && (
                 <div className="bg-white border border-slate-200 rounded-xl p-4">
@@ -2171,32 +2196,6 @@ export default function App() {
                       : 'Conectar y sincronizar'}
                   </button>
                   )}
-                </div>
-              )}
-
-
-              {isCalendarConnected && pendingSuggestionsCount > 0 && (
-                <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-                  <div className="flex items-start gap-3">
-                    <span className="bg-emerald-100 p-2 rounded-lg text-emerald-800 shrink-0">
-                      <Calendar className="w-5 h-5" />
-                    </span>
-                    <div>
-                      <h4 className="text-sm font-semibold text-emerald-950">
-                        Sugerencias de Google Calendar disponibles
-                      </h4>
-                      <p className="text-xs text-emerald-800 mt-0.5">
-                        Tienes {pendingSuggestionsCount} evento(s) que coinciden
-                        con tus proyectos y tareas listos para confirmar en un clic.
-                      </p>
-                    </div>
-                  </div>
-                  <button
-                    onClick={() => setActiveTab('calendar')}
-                    className="bg-emerald-600 hover:bg-emerald-700 text-white px-3.5 py-2 rounded-lg text-xs font-semibold whitespace-nowrap self-start sm:self-center transition-colors cursor-pointer"
-                  >
-                    Ver sugerencias
-                  </button>
                 </div>
               )}
 
