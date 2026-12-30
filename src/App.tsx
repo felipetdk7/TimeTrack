@@ -27,6 +27,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { AgentsPanel } from './AgentsPanel';
+import { ThemeToggle } from './ThemeToggle';
 import { CalendarSyncStatus } from './CalendarSyncStatus';
 import { Timesheet, TaskProgress } from './Timesheet';
 import { TaskAssignmentPanel, WeeklyGoalSettings } from './TimesheetAdmin';
@@ -1562,6 +1563,9 @@ export default function App() {
   if (!activeUser) {
     return (
       <div className="min-h-screen bg-slate-50 flex flex-col items-center justify-center p-6">
+        <div className="w-full max-w-md flex justify-end mb-3">
+          <ThemeToggle />
+        </div>
         <div className="w-full max-w-md bg-white border border-slate-200 rounded-2xl p-8 shadow-sm space-y-6">
           <div className="flex items-center gap-3">
             <span className="bg-emerald-600 p-2.5 rounded-xl text-white">
@@ -1684,16 +1688,17 @@ export default function App() {
 
       {/* HEADER */}
       <header className="sticky top-0 z-40 bg-slate-900 text-white px-4 py-3 shadow-md flex flex-wrap items-center justify-between border-b border-slate-800 gap-2">
-        <div className="flex items-center space-x-3 shrink-0">
+        <div className="w-full sm:w-auto flex items-center justify-between sm:justify-start gap-3 shrink-0">
           <span className="text-xl font-extrabold tracking-tight text-white flex items-center gap-1.5">
             <span className="bg-emerald-600 p-1.5 rounded-lg text-white">
               <Clock className="w-5 h-5" />
             </span>
             TimeTrack
           </span>
-          <span className="hidden sm:inline text-xs text-slate-400 border-l border-slate-700 pl-3">
+          <span className="hidden 2xl:inline text-xs text-slate-400 border-l border-slate-700 pl-3">
             América/Bogotá GMT-5
           </span>
+          <ThemeToggle />
         </div>
 
         <div className="flex flex-wrap items-center justify-center gap-2">
@@ -2994,7 +2999,7 @@ export default function App() {
                       }`}
                     >
                       <div
-                        className={`w-4 h-4 bg-white rounded-full shadow-sm transform transition-transform ${
+                        data-switch-knob className={`w-4 h-4 bg-white rounded-full shadow-sm transform transition-transform ${
                           isCalendarConnected
                             ? 'translate-x-5'
                             : 'translate-x-0'
@@ -3785,7 +3790,7 @@ export default function App() {
                             </div>
                             <div className="w-full bg-slate-100 rounded-full h-2 overflow-hidden">
                               <div
-                                className="h-full bg-slate-900 rounded-full"
+                                className="h-full bg-slate-900 rounded-full" data-chart-bar
                                 style={{ width: `${percent}%` }}
                               ></div>
                             </div>
