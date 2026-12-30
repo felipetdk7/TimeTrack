@@ -209,6 +209,7 @@ export default function App() {
   const [weekView, setWeekView] = useState<WeekViewMode>('list');
   const [selectedWeek, setSelectedWeek] = useState<string>(() => mondayOfWeek(getBogotaDateString(0)));
   const [settingsSection, setSettingsSection] = useState<SettingsSection>('rules');
+  const [reportsSubTab, setReportsSubTab] = useState<'summary' | 'history'>('summary');
   const setActiveTab = useCallback(
     (target: string) => {
       const resolved = resolveNavigation(target, activeUser?.role === 'Admin');
@@ -2675,13 +2676,35 @@ export default function App() {
 
 
 
-          {/* TAB 4: HISTORIAL DE HORAS */}
-          {activeTab === ('entries' as NavTab) && (
+          {/* TAB 6: REPORTES (ADMIN ONLY) */}
+          {activeTab === 'reports' && activeUser.role === 'Admin' && (
             <div className="space-y-6">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="tt-seg" role="tablist" aria-label="Vista de reportes del equipo">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={reportsSubTab === 'summary'}
+                    onClick={() => setReportsSubTab('summary')}
+                  >
+                    Resumen y reportes
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={reportsSubTab === 'history'}
+                    onClick={() => setReportsSubTab('history')}
+                  >
+                    Historial del equipo
+                  </button>
+                </div>
+              </div>
+              {reportsSubTab === 'history' ? (
+                <div className="space-y-6">
               <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between pb-3 border-b border-slate-200 gap-3">
                 <div>
                   <h1 className="text-2xl font-bold tracking-tight text-slate-900">
-                    Historial de Horas
+                    Historial del equipo
                   </h1>
                   <p className="text-xs text-slate-500">
                     {activeUser.role === 'Admin'
@@ -2843,11 +2866,8 @@ export default function App() {
                 </div>
               </div>
             </div>
-          )}
-
-          {/* TAB 6: REPORTES (ADMIN ONLY) */}
-          {activeTab === 'reports' && activeUser.role === 'Admin' && (
-            <div className="space-y-6">
+              ) : (
+              <div className="space-y-6">
               <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between pb-3 border-b border-slate-200 gap-4">
                 <div>
                   <h1 className="text-2xl font-bold tracking-tight text-slate-900">
@@ -3157,10 +3177,10 @@ export default function App() {
                   </table>
                 </div>
               </div>
+              </div>
+              )}
             </div>
           )}
-
-          {activeTab === 'settings' && settingsSection === 'agents' && <AgentsPanel />}
 
           {/* TAB 7: CONFIGURACIÓN (ADMIN ONLY) */}
           {activeTab === 'settings' && settingsSection === 'team' && activeUser.role === 'Admin' && (
