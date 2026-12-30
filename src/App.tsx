@@ -212,6 +212,10 @@ export default function App() {
   const [selectedWeek, setSelectedWeek] = useState<string>(() => mondayOfWeek(getBogotaDateString(0)));
   const [settingsSection, setSettingsSection] = useState<SettingsSection>('rules');
   const [reportsSubTab, setReportsSubTab] = useState<'summary' | 'history'>('summary');
+  const [skippedCalOnboarding, setSkippedCalOnboarding] = useState<boolean>(() => {
+    try { return localStorage.getItem('tt_skip_cal_onb') === '1'; } catch { return false; }
+  });
+  const [firstConfirmBanner, setFirstConfirmBanner] = useState(false);
   const setActiveTab = useCallback(
     (target: string) => {
       const resolved = resolveNavigation(target, activeUser?.role === 'Admin');
@@ -1120,6 +1124,7 @@ export default function App() {
     const payload = batchPayload(scope, {});
     setCalendarBatchBusy(true);
     try {
+      const hadZeroEntriesBeforeConfirm = activeUser ? entries.filter((e) => e.userId === activeUser.id).length === 0 : false;
       const res = await confirmCalendarBatch(payload, { dryRun: true, label });
       if (!res.success || !res.result) {
         showToast('error', res.error || 'No se pudo preparar la vista previa.');
@@ -2034,6 +2039,84 @@ export default function App() {
                       }}
                     />
                   );
+                })()}
+
+                {(() => {
+                  const userHasEntries = entries.some((e) => e.userId === activeUser.id);
+                  const firstName = (activeUser.name || '').split(' ')[0] || 'hola';
+                  const pendingWeekCount = weekDays.reduce((s, d) => s + d.pendingCount, 0);
+                  if (!isCalendarConnected && !skippedCalOnboarding && !userHasEntries) {
+                    return (
+                      <section className="tt-onb" data-testid="first-time-step1">
+                        <div className="tt-onb-steps" aria-label="Pasos iniciales">
+                          <span className="tt-onb-step on"><i>1</i> Conectar</span>
+                          <span aria-hidden="true">·</span>
+                          <span className="tt-onb-step"><i>2</i> Revisa</span>
+                          <span aria-hidden="true">·</span>
+                          <span className="tt-onb-step"><i>3</i> Confirma</span>
+                        </div>
+                        <h2>Hola, {firstName}. Convierte tu calendario en horas registradas en 2 clics.</h2>
+                        <p>
+                          Conecta tu Google Calendar para traer tus reuniones a Mi semana. TimeTrack sugiere el proyecto y tú solo revisas y confirmas.
+                        </p>
+                        <div className="tt-onb-actions">
+                          <button
+                            type="button"
+                            onClick={connectGoogleCalendar}
+                            className="tt-btn tt-btn-primary"
+                          >
+                            <Calendar className="w-4 h-4" />
+                            Conectar Google Calendar
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSkippedCalOnboarding(true);
+                              try { localStorage.setItem('tt_skip_cal_onb', '1'); } catch {}
+                            }}
+                            className="tt-btn tt-btn-ghost"
+                          >
+                            Prefiero registrar mis horas a mano
+                          </button>
+                        </div>
+                      </section>
+                    );
+                  }
+                  if (isCalendarConnected && !userHasEntries && pendingWeekCount > 0) {
+                    return (
+                      <section className="tt-onb" data-testid="first-time-step2">
+                        <div className="tt-onb-steps" aria-label="Pasos iniciales">
+                          <span className="tt-onb-step done"><i>✓</i> Conectar</span>
+                          <span aria-hidden="true">·</span>
+                          <span className="tt-onb-step on"><i>2</i> Revisa</span>
+                          <span aria-hidden="true">·</span>
+                          <span className="tt-onb-step"><i>3</i> Confirma</span>
+                        </div>
+                        <p>
+                          <strong className="text-slate-900">Encontramos {pendingWeekCount} {pendingWeekCount === 1 ? 'evento' : 'eventos'} esta semana.</strong>{' '}
+                          Revisa los marcados en amarillo y haz clic en Confirmar lo sugerido.
+                        </p>
+                      </section>
+                    );
+                  }
+                  if (firstConfirmBanner) {
+                    return (
+                      <div className="tt-banner ok" data-testid="first-time-step3" role="status">
+                        <Check className="w-4 h-4 shrink-0" />
+                        <p>
+                          <b>Listo.</b> Así será cada día: abres TimeTrack, revisas y confirmas, 2 clics.
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => setFirstConfirmBanner(false)}
+                          className="px-2.5 py-1 rounded-lg border border-current text-xs font-semibold cursor-pointer bg-transparent shrink-0"
+                        >
+                          Entendido
+                        </button>
+                      </div>
+                    );
+                  }
+                  return null;
                 })()}
 
                 <section className="tt-wk-summary" data-testid="week-summary">
