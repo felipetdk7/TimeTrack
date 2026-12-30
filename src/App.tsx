@@ -3527,109 +3527,137 @@ export default function App() {
       {/* CONFIRMATION DIALOG MODAL */}
       {batchPreview && (
         <div className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4" role="dialog" aria-modal="true" aria-labelledby="batch-preview-title">
-          <div className="bg-white rounded-xl shadow-xl max-w-2xl w-full max-h-[90vh] flex flex-col overflow-hidden border border-slate-200" data-testid="batch-preview">
-            <div className="bg-slate-900 text-white p-4 flex justify-between items-center shrink-0">
-              <span id="batch-preview-title" className="text-sm font-bold">Vista previa: {batchPreview.label}</span>
-              <button type="button" aria-label="Cerrar vista previa" onClick={() => setBatchPreview(null)}>
-                <X className="w-5 h-5 text-slate-400 hover:text-white" />
+          <div className="bg-surface rounded-xl shadow-xl max-w-2xl w-full max-h-[90vh] flex flex-col overflow-hidden border border-border" data-testid="batch-preview">
+            <div className="px-5 py-4 border-b border-border flex justify-between items-start gap-3 shrink-0">
+              <div>
+                <h2 id="batch-preview-title" className="text-base font-bold text-text">Revisa antes de registrar</h2>
+                <p className="text-xs text-text-muted mt-0.5" data-testid="batch-preview-scope">
+                  {batchPreview.scope || batchPreview.label}. Nada se guarda hasta que pulses &quot;Registrar&quot;.
+                </p>
+              </div>
+              <button type="button" aria-label="Cerrar vista previa" onClick={() => setBatchPreview(null)} className="text-text-muted hover:text-text cursor-pointer p-1">
+                <X className="w-5 h-5" />
               </button>
             </div>
             <div className="p-5 space-y-4 overflow-y-auto flex-1 text-xs">
-              {batchPreview.scope && (
-                <p className="text-slate-600" data-testid="batch-preview-scope">
-                  Alcance: {batchPreview.scope}. Solo se incluyen los eventos de ese período.
-                </p>
-              )}
               {(() => {
                 const rows = batchPreview.result.results;
                 const will = rows.filter((r) => r.result === 'would_register');
                 const low = rows.filter((r) => r.reason === 'low_confidence');
-                const skipped = rows.filter((r) => r.result !== 'would_register' && r.reason !== 'low_confidence');
+                const skipped = rows.filter((r) => r.result !== 'would_register' && r.reason !== 'low_confidence' && r.result !== 'already_registered');
                 const hours = Math.round(will.reduce((n, r) => n + (r.hours || 0), 0) * 100) / 100;
+                const shortDay = (date?: string) =>
+                  date
+                    ? new Date(date + 'T12:00:00-05:00').toLocaleDateString('es-CO', {
+                        weekday: 'short',
+                        day: 'numeric',
+                        timeZone: 'America/Bogota',
+                      })
+                    : '';
                 const reasonText = (r: (typeof rows)[number]) => {
-                  if (r.result === 'already_registered') return r.reason === 'matched_legacy' ? 'Ya registrado (registro previo)' : 'Ya registrado';
                   switch (r.reason) {
                     case 'possible_previous':
-                      return 'Posible registro previo' + (r.possiblePrevious ? ': ' + r.possiblePrevious.hours + ' h en ' + r.possiblePrevious.project + (r.possiblePrevious.task ? ' / ' + r.possiblePrevious.task : '') : '') + '. Resuélvelo en la tarjeta.';
+                      return 'Puede que ya esté registrado' + (r.possiblePrevious ? ': ' + formatHoursEs(r.possiblePrevious.hours) + ' h en ' + r.possiblePrevious.project + (r.possiblePrevious.task ? ' / ' + r.possiblePrevious.task : '') + ', ' + r.possiblePrevious.startTime + '–' + r.possiblePrevious.endTime : '');
                     case 'overlap':
-                      return 'Choca con otra entrada' + (r.overlapWith ? ': ' + r.overlapWith.project + (r.overlapWith.task ? ' / ' + r.overlapWith.task : '') + ' ' + r.overlapWith.startTime + '-' + r.overlapWith.endTime : '');
-                    case 'no_project': return 'Sin proyecto sugerido';
-                    case 'locked': return 'Período cerrado';
+                      return 'Se cruza con ' + (r.overlapWith ? r.overlapWith.project + (r.overlapWith.task ? ' / ' + r.overlapWith.task : '') + ', ' + r.overlapWith.startTime + '–' + r.overlapWith.endTime : 'otra entrada');
+                    case 'no_project': return 'Falta elegir el proyecto';
+                    case 'locked': return 'Día cerrado';
                     case 'discarded': return 'Descartado';
                     default: return r.error || 'Omitido';
                   }
                 };
-                const conf = (c?: string | null) => (c === 'high' ? 'confianza alta' : c === 'medium' ? 'confianza media' : c === 'low' ? 'confianza baja' : 'proyecto elegido');
                 return (
                   <>
-                    <p className="text-sm font-semibold text-slate-900" data-testid="batch-preview-count">
-                      Se registrarán {will.length} {will.length === 1 ? 'evento' : 'eventos'} ({hours} h)
-                    </p>
-                    {will.length > 0 && (
-                      <ul className="divide-y divide-slate-100 border border-slate-200 rounded-lg">
-                        {will.map((r) => (
-                          <li key={r.eventId} className="px-3 py-2" data-testid="batch-preview-register">
-                            <span className="font-semibold text-slate-800">{r.title}</span>
-                            <span className="text-slate-500"> · {r.date} {r.startTime}-{r.endTime}</span>
-                            <div className="text-slate-600">
-                              {r.project}{r.task ? ' / ' + r.task : ''} · {r.hours} h · {conf(r.confidence)}
-                            </div>
-                          </li>
-                        ))}
-                      </ul>
-                    )}
-                    {low.length > 0 && (
-                      <div className="space-y-1" data-testid="batch-preview-low">
-                        <p className="font-semibold text-amber-800">Confianza baja: excluidos por defecto ({low.length})</p>
-                        <ul className="divide-y divide-amber-100 border border-amber-200 rounded-lg bg-amber-50/40">
-                          {low.map((r) => (
-                            <li key={r.eventId} className="px-3 py-2 flex items-start gap-2">
-                              <input
-                                type="checkbox"
-                                className="mt-0.5"
-                                aria-label={'Incluir ' + (r.title || 'evento')}
-                                checked={Boolean(includeLowConfidence[r.eventId])}
-                                onChange={(e) => {
-                                  const next = { ...includeLowConfidence, [r.eventId]: e.target.checked };
-                                  setIncludeLowConfidence(next);
-                                  void refreshBatchPreview(next);
-                                }}
-                              />
-                              <span>
-                                <span className="font-semibold text-slate-800">{r.title}</span>
-                                <span className="text-slate-600"> · sugerido {r.project}. Marca la casilla para incluirlo.</span>
+                    <div className="border border-border rounded-lg overflow-hidden">
+                      <div className="px-3.5 py-2 bg-surface-sunken border-b border-border flex items-center justify-between">
+                        <span className="font-semibold text-text" data-testid="batch-preview-count">
+                          Se registrarán {will.length} {will.length === 1 ? 'evento' : 'eventos'} · {formatHoursEs(hours)} h
+                        </span>
+                      </div>
+                      {will.length === 0 ? (
+                        <p className="px-3.5 py-3 text-text-muted">No hay eventos listos para registrar en este lote.</p>
+                      ) : (
+                        <ul className="divide-y divide-border">
+                          {will.map((r) => (
+                            <li key={r.eventId} className="px-3.5 py-2.5 flex flex-wrap items-center gap-x-3 gap-y-1" data-testid="batch-preview-register">
+                              <span className="text-text-muted num capitalize w-24 shrink-0">
+                                {shortDay(r.date)} · {r.startTime}
                               </span>
+                              <span className="font-semibold text-text flex-1 min-w-[120px]">{r.title}</span>
+                              <span className="text-text-muted">
+                                {r.project}{r.task ? ' / ' + r.task : ' / General'}
+                              </span>
+                              <span className="font-semibold text-text num w-12 text-right">
+                                {formatHoursEs(r.hours || 0)} h
+                              </span>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
+
+                    {low.length > 0 && (
+                      <div className="border border-border rounded-lg overflow-hidden" data-testid="batch-preview-low">
+                        <div className="px-3.5 py-2 bg-surface-sunken border-b border-border flex flex-wrap items-center gap-2">
+                          <span className="font-semibold text-text">Sugerencia poco segura · {low.length}</span>
+                          <span className="text-text-muted">No se incluye, salvo que la marques</span>
+                        </div>
+                        <ul className="divide-y divide-border">
+                          {low.map((r) => (
+                            <li key={r.eventId} className="px-3.5 py-2.5 flex items-center justify-between gap-3">
+                              <div className="min-w-0">
+                                <span className="text-text-muted num capitalize mr-2">{shortDay(r.date)} · {r.startTime}</span>
+                                <span className="font-semibold text-text">{r.title}</span>
+                                <div className="text-text-muted mt-0.5">
+                                  Sugerido: {r.project}{r.task ? ' / ' + r.task : ' / General'} · {formatHoursEs(r.hours || 0)} h
+                                </div>
+                              </div>
+                              <label className="inline-flex items-center gap-1.5 font-semibold text-text cursor-pointer shrink-0">
+                                <input
+                                  type="checkbox"
+                                  aria-label={'Incluir ' + (r.title || 'evento')}
+                                  checked={Boolean(includeLowConfidence[r.eventId])}
+                                  onChange={(e) => {
+                                    const next = { ...includeLowConfidence, [r.eventId]: e.target.checked };
+                                    setIncludeLowConfidence(next);
+                                    void refreshBatchPreview(next);
+                                  }}
+                                />
+                                Incluir
+                              </label>
                             </li>
                           ))}
                         </ul>
                       </div>
                     )}
+
                     {skipped.length > 0 && (
-                      <div className="space-y-1">
-                        <p className="font-semibold text-slate-700">Omitidos ({skipped.length})</p>
-                        <ul className="divide-y divide-slate-100 border border-slate-200 rounded-lg">
+                      <div className="border border-border rounded-lg overflow-hidden">
+                        <div className="px-3.5 py-2 bg-surface-sunken border-b border-border flex flex-wrap items-center gap-2">
+                          <span className="font-semibold text-text">Siguen por revisar · {skipped.length}</span>
+                          <span className="text-text-muted">Necesitan que decidas tú</span>
+                        </div>
+                        <ul className="divide-y divide-border">
                           {skipped.map((r) => (
-                            <li key={r.eventId} className="px-3 py-2" data-testid="batch-preview-skip">
-                              <span className="font-semibold text-slate-800">{r.title || r.eventId}</span>
-                              <span className="text-slate-500"> · {reasonText(r)}</span>
-                              {r.reason === 'overlap' && r.overlapWith && (
-                                <>
-                                  {' '}
-                                  <button
-                                    type="button"
-                                    className="underline font-semibold text-orange-800 cursor-pointer"
-                                    onClick={() => {
-                                      const entry = entries.find((e) => e.id === r.overlapWith?.entryId);
-                                      if (entry) {
-                                        setBatchPreview(null);
-                                        openEditEntryModal(entry);
-                                      }
-                                    }}
-                                  >
-                                    Ver entrada
-                                  </button>
-                                </>
-                              )}
+                            <li key={r.eventId} className="px-3.5 py-2.5 flex items-center justify-between gap-3" data-testid="batch-preview-skip">
+                              <div className="min-w-0">
+                                <span className="text-text-muted num capitalize mr-2">{shortDay(r.date)} · {r.startTime}</span>
+                                <span className="font-semibold text-text">{r.title}</span>
+                                <div className="text-text-muted mt-0.5">{reasonText(r)}</div>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const id = r.eventId;
+                                  setBatchPreview(null);
+                                  setTimeout(() => {
+                                    document.getElementById('week-evt-' + id)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                                  }, 80);
+                                }}
+                                className="tt-btn tt-btn-ghost tt-btn-sm shrink-0"
+                              >
+                                Ir al evento
+                              </button>
                             </li>
                           ))}
                         </ul>
@@ -3639,19 +3667,29 @@ export default function App() {
                 );
               })()}
             </div>
-            <div className="p-4 border-t border-slate-200 flex justify-end gap-2 shrink-0">
-              <button type="button" onClick={() => setBatchPreview(null)} className="border border-slate-300 px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer">
-                Cancelar
-              </button>
+            <div className="px-5 py-3 border-t border-border bg-surface-sunken flex justify-end gap-2 shrink-0">
               <button
                 type="button"
-                data-testid="batch-preview-confirm"
-                disabled={calendarBatchBusy || !batchPreview.result.results.some((r) => r.result === 'would_register')}
-                onClick={() => void commitCalendarBatch()}
-                className="bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer"
+                onClick={() => setBatchPreview(null)}
+                className="tt-btn tt-btn-secondary"
               >
-                Registrar {batchPreview.result.results.filter((r) => r.result === 'would_register').length} {batchPreview.result.results.filter((r) => r.result === 'would_register').length === 1 ? 'evento' : 'eventos'}
+                Cancelar
               </button>
+              {(() => {
+                const will = batchPreview.result.results.filter((r) => r.result === 'would_register');
+                const hrs = Math.round(will.reduce((n, r) => n + (r.hours || 0), 0) * 100) / 100;
+                return (
+                  <button
+                    type="button"
+                    data-testid="batch-preview-confirm"
+                    disabled={calendarBatchBusy || will.length === 0}
+                    onClick={() => void commitCalendarBatch()}
+                    className={'tt-btn ' + (will.length > 0 ? 'tt-btn-primary' : 'tt-btn-secondary')}
+                  >
+                    Registrar {will.length} {will.length === 1 ? 'evento' : 'eventos'} ({formatHoursEs(hrs)} h)
+                  </button>
+                );
+              })()}
             </div>
           </div>
         </div>
