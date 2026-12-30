@@ -14,10 +14,10 @@ const META: Record<StatusKind, { label: string; Icon: typeof Check }> = {
   registrado: { label: 'Registrado', Icon: Check },
   'registro-previo': { label: 'Registro previo', Icon: Link2 },
   pendiente: { label: 'Pendiente', Icon: Clock },
-  posible: { label: 'Posible registro previo', Icon: HelpCircle },
-  'sin-coincidencia': { label: 'Sin coincidencia', Icon: Search },
+  posible: { label: '¿Ya lo registraste?', Icon: HelpCircle },
+  'sin-coincidencia': { label: 'Falta proyecto', Icon: Search },
   descartado: { label: 'Descartado', Icon: EyeOff },
-  bloqueado: { label: 'Bloqueado', Icon: Lock },
+  bloqueado: { label: 'Día cerrado', Icon: Lock },
   revisa: { label: 'Revisa', Icon: AlertTriangle },
 };
 
