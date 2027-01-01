@@ -1,0 +1,474 @@
+/* Theme tokens. The Vite plugin maps Tailwind utilities to these by role,
+   keeping hover, focus and disabled variants in their original cascade order. */
+:root {
+  color-scheme: light;
+  --tt-page: #f8fafc;
+  --tt-bg-amber-100: var(--color-amber-100);
+  --tt-bg-amber-50: var(--color-amber-50);
+  --tt-bg-amber-800: var(--color-amber-800);
+  --tt-bg-emerald-100: var(--color-emerald-100);
+  --tt-bg-emerald-50: var(--color-emerald-50);
+  --tt-bg-emerald-800: var(--color-emerald-800);
+  --tt-bg-indigo-100: var(--color-indigo-100);
+  --tt-bg-indigo-50: var(--color-indigo-50);
+  --tt-bg-indigo-800: var(--color-indigo-800);
+  --tt-bg-orange-100: var(--color-orange-100);
+  --tt-bg-orange-50: var(--color-orange-50);
+  --tt-bg-orange-800: var(--color-orange-800);
+  --tt-bg-red-100: var(--color-red-100);
+  --tt-bg-red-50: var(--color-red-50);
+  --tt-bg-red-800: var(--color-red-800);
+  --tt-bg-rose-100: var(--color-rose-100);
+  --tt-bg-rose-50: var(--color-rose-50);
+  --tt-bg-rose-800: var(--color-rose-800);
+  --tt-bg-sky-100: var(--color-sky-100);
+  --tt-bg-sky-50: var(--color-sky-50);
+  --tt-bg-sky-800: var(--color-sky-800);
+  --tt-bg-slate-100: var(--color-slate-100);
+  --tt-bg-slate-200: var(--color-slate-200);
+  --tt-bg-slate-300: var(--color-slate-300);
+  --tt-bg-slate-400: var(--color-slate-400);
+  --tt-bg-slate-50: var(--color-slate-50);
+  --tt-bg-slate-600: var(--color-slate-600);
+  --tt-bg-slate-700: var(--color-slate-700);
+  --tt-bg-slate-800: var(--color-slate-800);
+  --tt-bg-slate-900: var(--color-slate-900);
+  --tt-bg-slate-950: var(--color-slate-950);
+  --tt-bg-teal-100: var(--color-teal-100);
+  --tt-bg-teal-50: var(--color-teal-50);
+  --tt-bg-teal-800: var(--color-teal-800);
+  --tt-bg-violet-100: var(--color-violet-100);
+  --tt-bg-violet-50: var(--color-violet-50);
+  --tt-bg-violet-800: var(--color-violet-800);
+  --tt-bg-white: var(--color-white);
+  --tt-border-amber-100: var(--color-amber-100);
+  --tt-border-amber-200: var(--color-amber-200);
+  --tt-border-amber-300: var(--color-amber-300);
+  --tt-border-amber-400: var(--color-amber-400);
+  --tt-border-amber-800: var(--color-amber-800);
+  --tt-border-emerald-100: var(--color-emerald-100);
+  --tt-border-emerald-200: var(--color-emerald-200);
+  --tt-border-emerald-300: var(--color-emerald-300);
+  --tt-border-emerald-400: var(--color-emerald-400);
+  --tt-border-emerald-800: var(--color-emerald-800);
+  --tt-border-indigo-100: var(--color-indigo-100);
+  --tt-border-indigo-200: var(--color-indigo-200);
+  --tt-border-indigo-300: var(--color-indigo-300);
+  --tt-border-indigo-400: var(--color-indigo-400);
+  --tt-border-indigo-800: var(--color-indigo-800);
+  --tt-border-orange-100: var(--color-orange-100);
+  --tt-border-orange-200: var(--color-orange-200);
+  --tt-border-orange-300: var(--color-orange-300);
+  --tt-border-orange-400: var(--color-orange-400);
+  --tt-border-orange-800: var(--color-orange-800);
+  --tt-border-red-100: var(--color-red-100);
+  --tt-border-red-200: var(--color-red-200);
+  --tt-border-red-300: var(--color-red-300);
+  --tt-border-red-400: var(--color-red-400);
+  --tt-border-red-800: var(--color-red-800);
+  --tt-border-rose-100: var(--color-rose-100);
+  --tt-border-rose-200: var(--color-rose-200);
+  --tt-border-rose-300: var(--color-rose-300);
+  --tt-border-rose-400: var(--color-rose-400);
+  --tt-border-rose-800: var(--color-rose-800);
+  --tt-border-sky-100: var(--color-sky-100);
+  --tt-border-sky-200: var(--color-sky-200);
+  --tt-border-sky-300: var(--color-sky-300);
+  --tt-border-sky-400: var(--color-sky-400);
+  --tt-border-sky-800: var(--color-sky-800);
+  --tt-border-slate-100: var(--color-slate-100);
+  --tt-border-slate-200: var(--color-slate-200);
+  --tt-border-slate-300: var(--color-slate-300);
+  --tt-border-slate-400: var(--color-slate-400);
+  --tt-border-slate-600: var(--color-slate-600);
+  --tt-border-slate-700: var(--color-slate-700);
+  --tt-border-slate-800: var(--color-slate-800);
+  --tt-border-slate-900: var(--color-slate-900);
+  --tt-border-teal-100: var(--color-teal-100);
+  --tt-border-teal-200: var(--color-teal-200);
+  --tt-border-teal-300: var(--color-teal-300);
+  --tt-border-teal-400: var(--color-teal-400);
+  --tt-border-teal-800: var(--color-teal-800);
+  --tt-border-violet-100: var(--color-violet-100);
+  --tt-border-violet-200: var(--color-violet-200);
+  --tt-border-violet-300: var(--color-violet-300);
+  --tt-border-violet-400: var(--color-violet-400);
+  --tt-border-violet-800: var(--color-violet-800);
+  --tt-text-amber-900: var(--color-amber-900);
+  --tt-text-amber-950: var(--color-amber-950);
+  --tt-text-emerald-900: var(--color-emerald-900);
+  --tt-text-emerald-950: var(--color-emerald-950);
+  --tt-text-indigo-900: var(--color-indigo-900);
+  --tt-text-indigo-950: var(--color-indigo-950);
+  --tt-text-orange-900: var(--color-orange-900);
+  --tt-text-orange-950: var(--color-orange-950);
+  --tt-text-red-900: var(--color-red-900);
+  --tt-text-red-950: var(--color-red-950);
+  --tt-text-rose-900: var(--color-rose-900);
+  --tt-text-rose-950: var(--color-rose-950);
+  --tt-text-sky-900: var(--color-sky-900);
+  --tt-text-sky-950: var(--color-sky-950);
+  --tt-text-slate-100: var(--color-slate-100);
+  --tt-text-slate-200: var(--color-slate-200);
+  --tt-text-slate-700: var(--color-slate-700);
+  --tt-text-slate-800: var(--color-slate-800);
+  --tt-text-slate-900: var(--color-slate-900);
+  --tt-text-teal-900: var(--color-teal-900);
+  --tt-text-teal-950: var(--color-teal-950);
+  --tt-text-violet-900: var(--color-violet-900);
+  --tt-text-violet-950: var(--color-violet-950);
+  --tt-surface: #ffffff;
+  --tt-chrome: #0f172a;
+  --tt-chrome-raised: #1e293b;
+  --tt-chrome-raised-hover: #334155;
+  --tt-chrome-text: #f8fafc;
+  --tt-chrome-muted: #cbd5e1;
+  --tt-chrome-border: #475569;
+  --tt-focus: #065f46;
+  --tt-scroll-thumb: #8492a6;
+  --tt-scroll-track: #f1f5f9;
+  --tt-bg-amber-600: #925900;
+  --tt-bg-amber-700: #7c4a00;
+  --tt-bg-emerald-600: #1c7856;
+  --tt-bg-emerald-700: #18674a;
+  --tt-bg-indigo-600: #1c1e78;
+  --tt-bg-indigo-700: #181a67;
+  --tt-bg-orange-600: #78471c;
+  --tt-bg-orange-700: #673d18;
+  --tt-bg-red-600: #781c1c;
+  --tt-bg-red-700: #671818;
+  --tt-bg-rose-600: #781c2b;
+  --tt-bg-rose-700: #671825;
+  --tt-bg-sky-600: #1c5378;
+  --tt-bg-sky-700: #184867;
+  --tt-bg-teal-600: #1c7875;
+  --tt-bg-teal-700: #186765;
+  --tt-bg-violet-600: #3f1c78;
+  --tt-bg-violet-700: #371867;
+  --tt-text-amber-600: #854d00;
+  --tt-text-amber-700: #7c4900;
+  --tt-text-amber-800: #754500;
+  --tt-text-emerald-600: #177854;
+  --tt-text-emerald-700: #167451;
+  --tt-text-emerald-800: #146b4b;
+  --tt-text-indigo-600: #171878;
+  --tt-text-indigo-700: #161874;
+  --tt-text-indigo-800: #14166b;
+  --tt-text-orange-600: #784417;
+  --tt-text-orange-700: #744216;
+  --tt-text-orange-800: #6b3d14;
+  --tt-text-red-600: #781717;
+  --tt-text-red-700: #741616;
+  --tt-text-red-800: #6b1414;
+  --tt-text-rose-600: #781727;
+  --tt-text-rose-700: #741626;
+  --tt-text-rose-800: #6b1423;
+  --tt-text-sky-600: #175178;
+  --tt-text-sky-700: #164e74;
+  --tt-text-sky-800: #14486b;
+  --tt-text-slate-300: #526074;
+  --tt-text-slate-400: #526074;
+  --tt-text-slate-500: #475569;
+  --tt-text-slate-600: #3f4d60;
+  --tt-text-teal-600: #177875;
+  --tt-text-teal-700: #167471;
+  --tt-text-teal-800: #146b68;
+  --tt-text-violet-600: #3c1778;
+  --tt-text-violet-700: #3a1674;
+  --tt-text-violet-800: #36146b;
+}
+
+html.dark {
+  color-scheme: dark;
+  --tt-page: #141b26;
+  --tt-surface: #1d2633;
+  --tt-chrome: #101721;
+  --tt-chrome-raised: #243044;
+  --tt-chrome-raised-hover: #314058;
+  --tt-chrome-text: #f1f5f9;
+  --tt-chrome-muted: #c0ccdb;
+  --tt-chrome-border: #52627a;
+  --tt-focus: #6ee7b7;
+  --tt-scroll-thumb: #64748b;
+  --tt-scroll-track: #18212d;
+  --tt-bg-amber-100: #4f4122;
+  --tt-bg-amber-50: #3d321a;
+  --tt-bg-amber-600: #875300;
+  --tt-bg-amber-700: #754600;
+  --tt-bg-amber-800: #684000;
+  --tt-bg-emerald-100: #264a3d;
+  --tt-bg-emerald-50: #1d392f;
+  --tt-bg-emerald-600: #1f6b4f;
+  --tt-bg-emerald-700: #1a5b43;
+  --tt-bg-emerald-800: #206048;
+  --tt-bg-indigo-100: #26274a;
+  --tt-bg-indigo-50: #1d1e39;
+  --tt-bg-indigo-600: #1f206b;
+  --tt-bg-indigo-700: #1a1b5b;
+  --tt-bg-indigo-800: #202160;
+  --tt-bg-orange-100: #4a3726;
+  --tt-bg-orange-50: #392a1d;
+  --tt-bg-orange-600: #6b421f;
+  --tt-bg-orange-700: #5b381a;
+  --tt-bg-orange-800: #603e20;
+  --tt-bg-red-100: #4a2626;
+  --tt-bg-red-50: #391d1d;
+  --tt-bg-red-600: #6b1f1f;
+  --tt-bg-red-700: #5b1a1a;
+  --tt-bg-red-800: #602020;
+  --tt-bg-rose-100: #4a262c;
+  --tt-bg-rose-50: #391d22;
+  --tt-bg-rose-600: #6b1f2c;
+  --tt-bg-rose-700: #5b1a25;
+  --tt-bg-rose-800: #60202b;
+  --tt-bg-sky-100: #263c4a;
+  --tt-bg-sky-50: #1d2e39;
+  --tt-bg-sky-600: #1f4c6b;
+  --tt-bg-sky-700: #1a415b;
+  --tt-bg-sky-800: #204660;
+  --tt-bg-slate-100: #263243;
+  --tt-bg-slate-200: #344256;
+  --tt-bg-slate-300: #4a5a70;
+  --tt-bg-slate-400: #8b9bb0;
+  --tt-bg-slate-50: #18212d;
+  --tt-bg-slate-600: #6b7d95;
+  --tt-bg-slate-700: #3a4960;
+  --tt-bg-slate-800: #2d3a4e;
+  --tt-bg-slate-900: #34445b;
+  --tt-bg-slate-950: #0b1018;
+  --tt-bg-teal-100: #264a49;
+  --tt-bg-teal-50: #1d3938;
+  --tt-bg-teal-600: #1f6b68;
+  --tt-bg-teal-700: #1a5b59;
+  --tt-bg-teal-800: #20605e;
+  --tt-bg-violet-100: #34264a;
+  --tt-bg-violet-50: #281d39;
+  --tt-bg-violet-600: #3c1f6b;
+  --tt-bg-violet-700: #331a5b;
+  --tt-bg-violet-800: #382060;
+  --tt-bg-white: #1d2633;
+  --tt-border-amber-100: #584d32;
+  --tt-border-amber-200: #675937;
+  --tt-border-amber-300: #806d42;
+  --tt-border-amber-400: #b19043;
+  --tt-border-amber-800: #7c693c;
+  --tt-border-emerald-100: #32584a;
+  --tt-border-emerald-200: #376755;
+  --tt-border-emerald-300: #428069;
+  --tt-border-emerald-400: #43b189;
+  --tt-border-emerald-800: #3c7c64;
+  --tt-border-indigo-100: #323258;
+  --tt-border-indigo-200: #373867;
+  --tt-border-indigo-300: #424380;
+  --tt-border-indigo-400: #4345b1;
+  --tt-border-indigo-800: #3c3d7c;
+  --tt-border-orange-100: #584432;
+  --tt-border-orange-200: #674d37;
+  --tt-border-orange-300: #805f42;
+  --tt-border-orange-400: #b17743;
+  --tt-border-orange-800: #7c5a3c;
+  --tt-border-red-100: #583232;
+  --tt-border-red-200: #673737;
+  --tt-border-red-300: #804242;
+  --tt-border-red-400: #b14343;
+  --tt-border-red-800: #7c3c3c;
+  --tt-border-rose-100: #583238;
+  --tt-border-rose-200: #67373f;
+  --tt-border-rose-300: #80424c;
+  --tt-border-rose-400: #b14356;
+  --tt-border-rose-800: #7c3c46;
+  --tt-border-sky-100: #324958;
+  --tt-border-sky-200: #375467;
+  --tt-border-sky-300: #426780;
+  --tt-border-sky-400: #4385b1;
+  --tt-border-sky-800: #3c627c;
+  --tt-border-slate-100: #2b3748;
+  --tt-border-slate-200: #364458;
+  --tt-border-slate-300: #53637a;
+  --tt-border-slate-400: #8191a6;
+  --tt-border-slate-600: #60718a;
+  --tt-border-slate-700: #45556b;
+  --tt-border-slate-800: #3c4b60;
+  --tt-border-slate-900: #cbd5e1;
+  --tt-border-teal-100: #325857;
+  --tt-border-teal-200: #376765;
+  --tt-border-teal-300: #42807e;
+  --tt-border-teal-400: #43b1ae;
+  --tt-border-teal-800: #3c7c7a;
+  --tt-border-violet-100: #403258;
+  --tt-border-violet-200: #4a3767;
+  --tt-border-violet-300: #5a4280;
+  --tt-border-violet-400: #6e43b1;
+  --tt-border-violet-800: #543c7c;
+  --tt-text-amber-600: #f0d698;
+  --tt-text-amber-700: #f1d89d;
+  --tt-text-amber-800: #f3ddaa;
+  --tt-text-amber-900: #f5e2b8;
+  --tt-text-amber-950: #f7eac9;
+  --tt-text-emerald-600: #98f0d0;
+  --tt-text-emerald-700: #9df1d2;
+  --tt-text-emerald-800: #aaf3d8;
+  --tt-text-emerald-900: #b8f5de;
+  --tt-text-emerald-950: #c9f7e7;
+  --tt-text-indigo-600: #989af0;
+  --tt-text-indigo-700: #9d9ef1;
+  --tt-text-indigo-800: #aaabf3;
+  --tt-text-indigo-900: #b8b9f5;
+  --tt-text-indigo-950: #c9caf7;
+  --tt-text-orange-600: #f0c198;
+  --tt-text-orange-700: #f1c49d;
+  --tt-text-orange-800: #f3ccaa;
+  --tt-text-orange-900: #f5d4b8;
+  --tt-text-orange-950: #f7dfc9;
+  --tt-text-red-600: #f09898;
+  --tt-text-red-700: #f19d9d;
+  --tt-text-red-800: #f3aaaa;
+  --tt-text-red-900: #f5b8b8;
+  --tt-text-red-950: #f7c9c9;
+  --tt-text-rose-600: #f098a7;
+  --tt-text-rose-700: #f19dab;
+  --tt-text-rose-800: #f3aab6;
+  --tt-text-rose-900: #f5b8c2;
+  --tt-text-rose-950: #f7c9d1;
+  --tt-text-sky-600: #98cdf0;
+  --tt-text-sky-700: #9dcff1;
+  --tt-text-sky-800: #aad6f3;
+  --tt-text-sky-900: #b8dcf5;
+  --tt-text-sky-950: #c9e5f7;
+  --tt-text-slate-100: #f1f5f9;
+  --tt-text-slate-200: #e2e8f0;
+  --tt-text-slate-300: #a5b3c5;
+  --tt-text-slate-400: #aebccd;
+  --tt-text-slate-500: #b8c5d5;
+  --tt-text-slate-600: #c5d0de;
+  --tt-text-slate-700: #d5deea;
+  --tt-text-slate-800: #e5ecf5;
+  --tt-text-slate-900: #f1f5f9;
+  --tt-text-teal-600: #98f0ed;
+  --tt-text-teal-700: #9df1ee;
+  --tt-text-teal-800: #aaf3f0;
+  --tt-text-teal-900: #b8f5f3;
+  --tt-text-teal-950: #c9f7f6;
+  --tt-text-violet-600: #ba98f0;
+  --tt-text-violet-700: #bd9df1;
+  --tt-text-violet-800: #c6aaf3;
+  --tt-text-violet-900: #cfb8f5;
+  --tt-text-violet-950: #dbc9f7;
+}
+
+@layer base {
+  html, body {
+    background-color: var(--tt-page);
+    color: var(--tt-text-slate-900, #0f172a);
+  }
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--tt-scroll-thumb) var(--tt-scroll-track);
+  }
+  *::-webkit-scrollbar { width: 10px; height: 10px; }
+  *::-webkit-scrollbar-track { background: var(--tt-scroll-track); }
+  *::-webkit-scrollbar-thumb {
+    background: var(--tt-scroll-thumb);
+    border-radius: 8px;
+  }
+  input::placeholder, textarea::placeholder {
+    color: var(--tt-text-slate-500);
+    opacity: 1;
+  }
+  :focus-visible {
+    outline: 2px solid var(--tt-focus);
+    outline-offset: 2px;
+  }
+}
+
+/* Header, modal title bars and informational toasts are always dark surfaces. */
+header,
+div.bg-slate-900:not([data-chart-bar]) {
+  background-color: var(--tt-chrome);
+  border-color: var(--tt-chrome-border);
+}
+
+:is(header, div.bg-slate-900:not([data-chart-bar])) :is(.text-slate-400, .text-slate-500),
+:is(header, div.bg-slate-900:not([data-chart-bar])) {
+  color: var(--tt-chrome-text);
+}
+:is(header, div.bg-slate-900:not([data-chart-bar])) :is(.text-slate-300, .text-slate-400, .text-slate-500) {
+  color: var(--tt-chrome-muted);
+}
+:is(header, div.bg-slate-900:not([data-chart-bar])) .text-emerald-400 {
+  color: #6ee7b7;
+}
+:is(header, div.bg-slate-900:not([data-chart-bar])) :focus-visible {
+  outline-color: #6ee7b7;
+}
+
+html.dark :is(header, div.bg-slate-900:not([data-chart-bar])) .bg-slate-800 {
+  background-color: var(--tt-chrome-raised);
+}
+html.dark :is(header, div.bg-slate-900:not([data-chart-bar])) .bg-slate-800:hover.hover\:bg-slate-700 {
+  background-color: var(--tt-chrome-raised-hover);
+}
+
+html.dark select,
+html.dark input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+html.dark textarea {
+  color-scheme: dark;
+}
+html.dark select:not(header select),
+html.dark input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not(:is(header input)),
+html.dark textarea {
+  background-color: var(--tt-surface);
+  color: #f1f5f9;
+}
+html.dark input[type="checkbox"],
+html.dark input[type="radio"],
+html.dark input[type="range"] {
+  accent-color: #34d399;
+}
+select option, select optgroup {
+  background-color: var(--tt-surface);
+  color: var(--tt-text-slate-900, #0f172a);
+}
+header select option, header select optgroup {
+  background-color: #1d2633;
+  color: #f1f5f9;
+}
+
+html.dark .bg-slate-950\/50,
+html.dark .bg-black\/40 {
+  background-color: rgb(5 10 18 / 65%);
+}
+
+html.dark [data-chart-bar] {
+  background-color: #7dd3fc;
+}
+html.dark [data-progress-emerald],
+html.dark .bg-emerald-500 {
+  background-color: #34d399;
+}
+html.dark .bg-red-500 {
+  background-color: #fb7185;
+}
+html.dark [data-switch-knob] {
+  background-color: #f1f5f9;
+}
+html.dark [data-kanban-task] {
+  border-color: var(--tt-border-slate-300);
+}
+html.dark .gsi-material-button {
+  background-color: var(--tt-surface);
+  border-color: var(--tt-border-slate-300);
+  color: #f1f5f9;
+}
+html.dark .gsi-material-button:not(:disabled):hover,
+html.dark .gsi-material-button:disabled {
+  background-color: var(--tt-bg-slate-100);
+  border-color: var(--tt-border-slate-400);
+}
+
+
+/* Notification count badges use white text in both themes. */
+html .bg-red-500.text-white,
+html.dark .bg-red-500.text-white {
+  background-color: #b91c1c;
+}

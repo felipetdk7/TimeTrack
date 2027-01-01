@@ -1,0 +1,8 @@
+# Copy to .dev.vars for local `wrangler dev` (never commit .dev.vars)
+ENVIRONMENT=development
+SESSION_SECRET=change-me-to-a-long-random-string-at-least-32-chars
+GOOGLE_CLIENT_ID=
+GOOGLE_CLIENT_SECRET=
+GOOGLE_REDIRECT_URI=http://localhost:8787/api/auth/google/callback
+ALLOWED_DOMAIN=theideasfactory.com.co
+ADMIN_EMAILS=digital@theideasfactory.com.co

@@ -17,3 +17,4 @@ Per-change specifications: user stories, acceptance criteria, test mapping, and 
 |----|------|-------|--------|
 | SPEC-001 | [001-demo-mode-baseline.md](./001-demo-mode-baseline.md) | 0 | see file |
 | SPEC-002 | [002-quality-tooling.md](./002-quality-tooling.md) | 1 | draft |
+| SPEC-004 | [004-ux-block-1.md](./004-ux-block-1.md) | 1 | approved |

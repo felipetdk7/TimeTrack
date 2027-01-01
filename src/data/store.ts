@@ -1,9 +1,6 @@
-import { useState, useEffect, useCallback } from 'react';
-import type { User as FirebaseUser } from 'firebase/auth';
-import {
-  fetchGoogleCalendarEvents,
-  GoogleAuthExpiredError,
-} from '../services/googleWorkspace';
+import { useState, useCallback, useRef, useEffect } from 'react';
+import { api, ApiError } from '../services/api';
+import { usePeriods } from './usePeriods';
 
 export interface User {
   id: string;
@@ -17,7 +14,7 @@ export interface Project {
   id: string;
   name: string;
   client: string;
-  color: string; // e.g., 'emerald', 'sky', 'indigo', 'amber', 'rose', 'violet'
+  color: string;
   active: boolean;
 }
 
@@ -26,10 +23,11 @@ export interface Task {
   projectId: string;
   name: string;
   description: string;
-  estimatedHours: number;
-  assignedTo: string; // user id
+  estimatedHours: number | null;
+  assignedTo: string;
   status: 'To do' | 'In progress' | 'Done';
-  dueDate?: string; // YYYY-MM-DD
+  dueDate?: string;
+  canChangeStatus?: boolean;
 }
 
 export interface TimeEntry {
@@ -37,9 +35,9 @@ export interface TimeEntry {
   userId: string;
   projectId: string;
   taskId: string;
-  date: string; // YYYY-MM-DD in America/Bogota
-  startTime: string; // HH:MM in America/Bogota
-  endTime: string; // HH:MM in America/Bogota
+  date: string;
+  startTime: string;
+  endTime: string;
   durationMinutes: number;
   note: string;
   source: 'manual' | 'timer' | 'calendar';
@@ -49,25 +47,103 @@ export interface TimeEntry {
 export interface CalendarEvent {
   id: string;
   title: string;
-  startTime: string; // HH:MM
-  endTime: string; // HH:MM
-  date: string; // YYYY-MM-DD
+  startTime: string;
+  endTime: string;
+  date: string;
   matchedProjectId?: string;
   matchedTaskId?: string;
-  status: 'pending' | 'confirmed' | 'discarded';
+  matchSource?: 'history' | 'exact' | 'suggested' | 'admin_rule' | 'user_rule';
+  confidence?: 'high' | 'medium' | 'low' | null;
+  status: 'pending' | 'confirmed' | 'discarded' | 'locked' | 'unmatched' | 'possible';
+  durationMinutes?: number;
+  registered?: {
+    entryId: string;
+    hours: number;
+    projectId: string;
+    project: string;
+    taskId: string;
+    task: string;
+    matchedLegacy?: boolean;
+  } | null;
+  possiblePrevious?: CalendarEntryRef | null;
+  overlap?: CalendarOverlapRef | null;
 }
 
+export type CalendarEntryRef = {
+  entryId: string;
+  hours: number;
+  projectId: string;
+  project: string;
+  taskId: string;
+  task: string;
+  date: string;
+  startTime: string;
+  endTime: string;
+  note: string;
+};
+
+export type CalendarOverlapRef = {
+  entryId: string;
+  project: string;
+  task: string;
+  date: string;
+  startTime: string;
+  endTime: string;
+  note: string;
+};
+
+export type CalendarConfirmBatchResult = {
+  dryRun: boolean;
+  summary: string;
+  counts: {
+    registered: number;
+    skipped: number;
+    skippedNoProject: number;
+    skippedLocked: number;
+    skippedAlreadyRegistered: number;
+    skippedDiscarded: number;
+    skippedOverlap: number;
+    skippedOther: number;
+  };
+  results: Array<{
+    eventId: string;
+    title?: string;
+    result: 'registered' | 'would_register' | 'already_registered' | 'skipped';
+    reason?: string;
+    error?: string;
+    entryId?: string;
+    project?: string;
+    task?: string;
+    date?: string;
+    startTime?: string;
+    endTime?: string;
+    hours?: number;
+    confidence?: 'high' | 'medium' | 'low' | null;
+    possiblePrevious?: CalendarEntryRef;
+    overlapWith?: CalendarOverlapRef | null;
+  }>;
+  batchId?: string | null;
+  undoWindowHours?: number;
+}
+
+export type CalendarBatchEvent = {
+  eventId: string;
+  projectId?: string;
+  taskId?: string;
+  allowLowConfidence?: boolean;
+};
+
 export interface SystemSettings {
-  lockDays: number; // lock entries older than X days
-  companyDomain: string; // optional restriction to company domain (empty = any Google account)
+  lockDays: number;
+  companyDomain: string;
+  weeklyGoalHours?: number;
 }
 
 export interface TimerState {
   taskId: string | null;
-  startTime: string | null; // ISO String when it started
+  startTime: string | null;
 }
 
-// Bogota timezone date/time helpers
 export const getBogotaDateString = (dateOffset: number = 0): string => {
   const now = new Date();
   const target = new Date(now.getTime() + dateOffset * 24 * 60 * 60 * 1000);
@@ -102,7 +178,7 @@ export const getBogotaWeekDates = (): string[] => {
   const todayBogota = getBogotaDateString(0);
   const [y, m, d] = todayBogota.split('-').map(Number);
   const utcDate = new Date(Date.UTC(y, m - 1, d));
-  const dayOfWeek = utcDate.getUTCDay(); // 0=Sun, 1=Mon
+  const dayOfWeek = utcDate.getUTCDay();
   const diffToMonday = -((dayOfWeek + 6) % 7);
 
   const dates: string[] = [];
@@ -116,108 +192,44 @@ export const getBogotaWeekDates = (): string[] => {
   return dates;
 };
 
-const getLocalStorageItem = <T>(key: string, defaultValue: T): T => {
-  const saved = localStorage.getItem(key);
-  if (saved !== null) {
-    try {
-      return JSON.parse(saved);
-    } catch (e) {
-      console.error(`Error parsing LocalStorage key "${key}"`, e);
-    }
-  }
-  return defaultValue;
-};
-
-const setLocalStorageItem = <T>(key: string, value: T): void => {
-  localStorage.setItem(key, JSON.stringify(value));
-};
-
-const DEMO_PROJECT_IDS = new Set(['proj-1', 'proj-2', 'proj-3']);
-const DEMO_TASK_IDS = new Set(['task-1', 'task-2', 'task-3', 'task-4', 'task-5', 'task-6']);
-const DEMO_ENTRY_IDS = new Set(['entry-1', 'entry-2', 'entry-3', 'entry-4', 'entry-5', 'entry-6']);
-const DEMO_CAL_IDS = new Set(['cal-event-1', 'cal-event-2', 'cal-event-3', 'cal-event-4']);
-const DEMO_USER_IDS = new Set(['user-1', 'user-2', 'user-3']);
-
-// Clean out any legacy demo/seed items once while preserving user-created data
-const ensureCleanWorkspace = () => {
-  if (localStorage.getItem('tt_clean_workspace_v1')) return;
-
-  const existingProjects = getLocalStorageItem<Project[]>('tt_projects', []);
-  const cleanProjects = existingProjects.filter((p) => !DEMO_PROJECT_IDS.has(p.id));
-  setLocalStorageItem('tt_projects', cleanProjects);
-
-  const existingTasks = getLocalStorageItem<Task[]>('tt_tasks', []);
-  const cleanTasks = existingTasks.filter((t) => !DEMO_TASK_IDS.has(t.id));
-  setLocalStorageItem('tt_tasks', cleanTasks);
-
-  const existingEntries = getLocalStorageItem<TimeEntry[]>('tt_entries', []);
-  const cleanEntries = existingEntries.filter((e) => !DEMO_ENTRY_IDS.has(e.id));
-  setLocalStorageItem('tt_entries', cleanEntries);
-
-  const existingCal = getLocalStorageItem<CalendarEvent[]>('tt_calendar_events', []);
-  const cleanCal = existingCal.filter((c) => !DEMO_CAL_IDS.has(c.id));
-  setLocalStorageItem('tt_calendar_events', cleanCal);
-
-  const existingUsers = getLocalStorageItem<User[]>('tt_users', []);
-  const cleanUsers = existingUsers.filter((u) => !DEMO_USER_IDS.has(u.id));
-  setLocalStorageItem('tt_users', cleanUsers);
-
-  const activeUser = getLocalStorageItem<User | null>('tt_active_user', null);
-  if (activeUser && DEMO_USER_IDS.has(activeUser.id)) {
-    localStorage.removeItem('tt_active_user');
-  }
-
-  const existingSettings = getLocalStorageItem<SystemSettings | null>('tt_settings', null);
-  if (!existingSettings || existingSettings.companyDomain === 'tuempresa.com') {
-    setLocalStorageItem('tt_settings', {
-      lockDays: existingSettings?.lockDays ?? 5,
-      companyDomain: '',
-    });
-  }
-
-  localStorage.setItem('tt_clean_workspace_v1', 'true');
-};
-
 export const DEMO_MODE_KEY = 'tt_demo_mode';
-const DEMO_USER: User = {
-  id: 'demo-admin',
-  name: 'Demo Manager',
-  email: 'demo@timetrack.local',
-  role: 'Admin',
-};
-const DEMO_TEAMMATE: User = {
-  id: 'demo-employee',
-  name: 'Ana Gómez',
-  email: 'ana@timetrack.local',
-  role: 'Employee',
-};
 
-const buildDemoSeed = () => {
-  const week = getBogotaWeekDates();
-  const projects: Project[] = [
-    { id: 'demo-proj-1', name: 'Rediseño Web', client: 'The Ideas Factory', color: 'emerald', active: true },
-    { id: 'demo-proj-2', name: 'App Móvil', client: 'Cliente Demo', color: 'sky', active: true },
-    { id: 'demo-proj-3', name: 'Marketing Q4', client: 'Interno', color: 'amber', active: true },
-  ];
-  const tasks: Task[] = [
-    { id: 'demo-task-1', projectId: 'demo-proj-1', name: 'Wireframes home', description: 'Bocetos de la página principal.', estimatedHours: 6, assignedTo: DEMO_USER.id, status: 'In progress' },
-    { id: 'demo-task-2', projectId: 'demo-proj-1', name: 'Componentes UI', description: 'Librería de componentes reutilizables.', estimatedHours: 8, assignedTo: DEMO_USER.id, status: 'To do' },
-    { id: 'demo-task-3', projectId: 'demo-proj-2', name: 'Login OAuth', description: 'Autenticación con Google.', estimatedHours: 5, assignedTo: DEMO_TEAMMATE.id, status: 'Done' },
-    { id: 'demo-task-4', projectId: 'demo-proj-2', name: 'Pantalla perfil', description: 'Datos y preferencias del usuario.', estimatedHours: 4, assignedTo: DEMO_TEAMMATE.id, status: 'In progress' },
-    { id: 'demo-task-5', projectId: 'demo-proj-3', name: 'Landing campaña', description: 'Landing de la campaña de fin de año.', estimatedHours: 10, assignedTo: DEMO_USER.id, status: 'To do' },
-  ];
-  const entries: TimeEntry[] = [
-    { id: 'demo-entry-1', userId: DEMO_USER.id, projectId: 'demo-proj-1', taskId: 'demo-task-1', date: week[0], startTime: '09:00', endTime: '12:00', durationMinutes: 180, note: 'Avance de wireframes', source: 'timer' },
-    { id: 'demo-entry-2', userId: DEMO_USER.id, projectId: 'demo-proj-1', taskId: 'demo-task-2', date: week[0], startTime: '14:00', endTime: '16:30', durationMinutes: 150, note: 'Componentes base', source: 'manual' },
-    { id: 'demo-entry-3', userId: DEMO_TEAMMATE.id, projectId: 'demo-proj-2', taskId: 'demo-task-3', date: week[1], startTime: '08:30', endTime: '11:00', durationMinutes: 150, note: 'OAuth listo', source: 'timer' },
-    { id: 'demo-entry-4', userId: DEMO_USER.id, projectId: 'demo-proj-3', taskId: 'demo-task-5', date: week[1], startTime: '13:00', endTime: '15:00', durationMinutes: 120, note: 'Copy de campaña', source: 'manual' },
-  ];
-  const calendarEvents: CalendarEvent[] = [
-    { id: 'demo-cal-1', title: '[Rediseño Web] Wireframes home', startTime: '10:00', endTime: '11:30', date: week[2], matchedProjectId: 'demo-proj-1', matchedTaskId: 'demo-task-1', status: 'pending' },
-    { id: 'demo-cal-2', title: '[App Móvil] Pantalla perfil', startTime: '15:00', endTime: '16:00', date: week[3], matchedProjectId: 'demo-proj-2', matchedTaskId: 'demo-task-4', status: 'pending' },
-  ];
-  return { users: [DEMO_USER, DEMO_TEAMMATE], projects, tasks, entries, calendarEvents };
-};
+const LEGACY_DISCARDED_KEY = 'tt_discarded_calendar_ids';
+
+async function migrateLegacyDiscards(): Promise<void> {
+  try {
+    const raw = localStorage.getItem(LEGACY_DISCARDED_KEY);
+    if (raw === null) return;
+    let parsed: unknown = [];
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      parsed = [];
+    }
+    const ids = Array.isArray(parsed)
+      ? [...new Set(parsed.filter((id): id is string => typeof id === 'string' && id.trim().length > 0 && id.length <= 1024))]
+      : [];
+    for (let i = 0; i < ids.length; i += 1000) {
+      await api.discardCalendarEvents(ids.slice(i, i + 1000));
+    }
+    localStorage.removeItem(LEGACY_DISCARDED_KEY);
+  } catch {
+    // Keep the legacy value for a later retry; the server remains the source of truth.
+  }
+}
+
+function calendarStatus(
+  evt: CalendarEvent,
+  logged: Set<string>,
+  discarded: Set<string>
+): CalendarEvent['status'] {
+  if ((evt.status as string) === 'registered' || logged.has(evt.id)) return 'confirmed';
+  if (discarded.has(evt.id) || evt.status === 'discarded') return 'discarded';
+  if (evt.status === 'locked') return 'locked';
+  if (evt.status === 'possible') return 'possible';
+  if (evt.status === 'unmatched') return 'unmatched';
+  return 'pending';
+}
 
 export const useTimeTrackStore = () => {
   const [users, setUsers] = useState<User[]>([]);
@@ -226,6 +238,10 @@ export const useTimeTrackStore = () => {
   const [entries, setEntries] = useState<TimeEntry[]>([]);
   const [calendarEvents, setCalendarEvents] = useState<CalendarEvent[]>([]);
   const [discardedCalIds, setDiscardedCalIds] = useState<string[]>([]);
+  const [calendarRegisteredCount, setCalendarRegisteredCount] = useState(0);
+  const calendarOwner = useRef<string | null>(null);
+  const calendarGeneration = useRef(0);
+  const calendarInit = useRef<Promise<void> | null>(null);
   const [settings, setSettings] = useState<SystemSettings>({
     lockDays: 5,
     companyDomain: '',
@@ -235,206 +251,179 @@ export const useTimeTrackStore = () => {
   const [isCalendarConnected, setIsCalendarConnected] = useState<boolean>(true);
   const [lastCalendarSync, setLastCalendarSync] = useState<string | null>(null);
 
-  useEffect(() => {
-    ensureCleanWorkspace();
-    setUsers(getLocalStorageItem('tt_users', []));
-    setProjects(getLocalStorageItem('tt_projects', []));
-    setTasks(getLocalStorageItem('tt_tasks', []));
-    setEntries(getLocalStorageItem('tt_entries', []));
-    setCalendarEvents(getLocalStorageItem('tt_calendar_events', []));
-    setDiscardedCalIds(getLocalStorageItem('tt_discarded_calendar_ids', []));
-    setSettings(getLocalStorageItem('tt_settings', { lockDays: 5, companyDomain: '' }));
-    setTimer(getLocalStorageItem('tt_timer', { taskId: null, startTime: null }));
-    setIsCalendarConnected(getLocalStorageItem('tt_is_calendar_connected', true));
-    setLastCalendarSync(localStorage.getItem('tt_last_calendar_sync'));
+  const pendingTaskStatuses = useRef(new Map<string, Task['status']>());
+  const taskStatusChanges = useRef(
+    new Map<string, { revision: number; status: Task['status'] }>()
+  );
+  const taskStatusRevision = useRef(0);
 
-    if (localStorage.getItem(DEMO_MODE_KEY) === 'true') {
-      const demoUser = getLocalStorageItem<User | null>('tt_active_user', null);
-      if (demoUser) setActiveUser(demoUser);
+  type OrderOperation = { orderedTaskIds: string[] };
+  const [taskOrder, setTaskOrder] = useState<Record<string, number>>({});
+  const confirmedTaskOrder = useRef<Record<string, number>>({});
+  const pendingTaskOrders = useRef<OrderOperation[]>([]);
+  const taskOrderQueue = useRef<Promise<void>>(Promise.resolve());
+  const taskOrderRevision = useRef(0);
+  const taskOrderSession = useRef(0);
+  const taskOrderUser = useRef<string | null>(null);
+
+  const publishTaskOrder = useCallback(() => {
+    const next = { ...confirmedTaskOrder.current };
+    for (const operation of pendingTaskOrders.current) {
+      operation.orderedTaskIds.forEach((id, index) => {
+        next[id] = index;
+      });
     }
+    setTaskOrder(next);
   }, []);
 
-  const saveUsers = (newUsers: User[]) => {
-    setUsers(newUsers);
-    setLocalStorageItem('tt_users', newUsers);
-  };
+  const resetTaskOrder = useCallback(() => {
+    taskOrderSession.current++;
+    taskOrderRevision.current++;
+    confirmedTaskOrder.current = {};
+    pendingTaskOrders.current = [];
+    taskOrderUser.current = null;
+    setTaskOrder({});
+  }, []);
 
-  const saveProjects = (newProjects: Project[]) => {
-    setProjects(newProjects);
-    setLocalStorageItem('tt_projects', newProjects);
-  };
-
-  const saveTasks = (newTasks: Task[]) => {
-    setTasks(newTasks);
-    setLocalStorageItem('tt_tasks', newTasks);
-  };
-
-  const saveEntries = (newEntries: TimeEntry[]) => {
-    setEntries(newEntries);
-    setLocalStorageItem('tt_entries', newEntries);
-  };
-
-  const saveCalendarEvents = (newEvents: CalendarEvent[]) => {
-    setCalendarEvents(newEvents);
-    setLocalStorageItem('tt_calendar_events', newEvents);
-  };
-
-  const saveDiscardedCalIds = (ids: string[]) => {
-    setDiscardedCalIds(ids);
-    setLocalStorageItem('tt_discarded_calendar_ids', ids);
-  };
-
-  const saveSettings = (newSettings: SystemSettings) => {
-    setSettings(newSettings);
-    setLocalStorageItem('tt_settings', newSettings);
-  };
-
-  const setCalendarConnectedState = (connected: boolean) => {
-    setIsCalendarConnected(connected);
-    setLocalStorageItem('tt_is_calendar_connected', connected);
-  };
-
-  // Upsert Firebase Google user into local team directory & activeUser
-  const upsertAuthenticatedUser = useCallback(
-    (
-      fbUser: FirebaseUser
-    ): { allowed: boolean; user?: User; error?: string } => {
-      const email = (fbUser.email || '').toLowerCase();
-      if (!email) {
-        return {
-          allowed: false,
-          error: 'No se pudo obtener el correo electrónico de la cuenta de Google.',
-        };
-      }
-
-      const currentSettings = getLocalStorageItem<SystemSettings>('tt_settings', {
-        lockDays: 5,
-        companyDomain: '',
-      });
-      const domainFilter = currentSettings.companyDomain.trim().toLowerCase();
-      if (domainFilter && !email.endsWith(`@${domainFilter}`)) {
-        return {
-          allowed: false,
-          error: `Acceso restringido al dominio corporativo @${domainFilter}. Tu cuenta (${email}) no pertenece a este dominio.`,
-        };
-      }
-
-      const currentUsers = getLocalStorageItem<User[]>('tt_users', []);
-      const existingIndex = currentUsers.findIndex(
-        (u) => u.email.toLowerCase() === email || u.id === fbUser.uid
-      );
-
-      let resolvedUser: User;
-      let nextUsers: User[];
-
-      if (existingIndex >= 0) {
-        const existing = currentUsers[existingIndex];
-        resolvedUser = {
-          ...existing,
-          id: fbUser.uid,
-          name: fbUser.displayName || existing.name || email.split('@')[0],
-          email,
-          avatar: fbUser.photoURL || existing.avatar,
-        };
-        nextUsers = currentUsers.map((u, idx) =>
-          idx === existingIndex ? resolvedUser : u
-        );
-
-        // Migrate any tasks or entries assigned to pre-registered ID over to the Firebase UID
-        if (existing.id !== fbUser.uid) {
-          const currentTasks = getLocalStorageItem<Task[]>('tt_tasks', []);
-          const updatedTasks = currentTasks.map((t) =>
-            t.assignedTo === existing.id ? { ...t, assignedTo: fbUser.uid } : t
-          );
-          saveTasks(updatedTasks);
-
-          const currentEntries = getLocalStorageItem<TimeEntry[]>('tt_entries', []);
-          const updatedEntries = currentEntries.map((e) =>
-            e.userId === existing.id ? { ...e, userId: fbUser.uid } : e
-          );
-          saveEntries(updatedEntries);
-        }
-      } else {
-        const hasAdmin = currentUsers.some((u) => u.role === 'Admin');
-        resolvedUser = {
-          id: fbUser.uid,
-          name: fbUser.displayName || email.split('@')[0],
-          email,
-          role: hasAdmin ? 'Employee' : 'Admin',
-          avatar: fbUser.photoURL || undefined,
-        };
-        nextUsers = [...currentUsers, resolvedUser];
-      }
-
-      saveUsers(nextUsers);
-      setActiveUser(resolvedUser);
-      setLocalStorageItem('tt_active_user', resolvedUser);
-      return { allowed: true, user: resolvedUser };
+  const applyBootstrap = useCallback(
+    (data: Awaited<ReturnType<typeof api.bootstrap>>) => {
+      setUsers(data.users);
+      setProjects(data.projects);
+      setTasks(data.tasks);
+      setEntries(data.entries);
+      setSettings(data.settings);
+      setTimer(data.timer);
+      if (data.user) setActiveUser(data.user);
     },
     []
   );
 
+  const refreshFromServer = useCallback(async () => {
+    const startedAt = taskStatusRevision.current;
+    const orderStartedAt = taskOrderRevision.current;
+    const session = taskOrderSession.current;
+    const data = await api.bootstrap();
+    const loadedUser = data.user?.id || null;
+    if (session === taskOrderSession.current) {
+      if (taskOrderUser.current !== loadedUser) {
+        resetTaskOrder();
+        taskOrderUser.current = loadedUser;
+        confirmedTaskOrder.current = { ...(data.taskOrder || {}) };
+        publishTaskOrder();
+      } else if (
+        orderStartedAt === taskOrderRevision.current &&
+        pendingTaskOrders.current.length === 0
+      ) {
+        confirmedTaskOrder.current = { ...(data.taskOrder || {}) };
+        publishTaskOrder();
+      }
+    }
+    applyBootstrap({
+      ...data,
+      tasks: data.tasks.map((task) => {
+        const pending = pendingTaskStatuses.current.get(task.id);
+        if (pending) return { ...task, status: pending };
+        const change = taskStatusChanges.current.get(task.id);
+        return change && change.revision > startedAt
+          ? { ...task, status: change.status }
+          : task;
+      }),
+    });
+  }, [applyBootstrap, publishTaskOrder, resetTaskOrder]);
+
+  const resetCalendarState = useCallback(() => {
+    calendarGeneration.current++;
+    calendarOwner.current = null;
+    calendarInit.current = null;
+    setCalendarEvents([]);
+    setDiscardedCalIds([]);
+    setCalendarRegisteredCount(0);
+    setLastCalendarSync(null);
+  }, []);
+
+  const setSessionUser = useCallback(
+    async (user: User | null) => {
+      if (!user) {
+        setActiveUser(user);
+        resetTaskOrder();
+      }
+      if (user) {
+        if (calendarOwner.current !== user.id) {
+          resetCalendarState();
+          calendarOwner.current = user.id;
+          const generation = calendarGeneration.current;
+          calendarInit.current = (async () => {
+            await migrateLegacyDiscards();
+            try {
+              const state = await api.calendarState();
+              if (generation !== calendarGeneration.current) return;
+              setCalendarEvents(
+                state.events.map((evt) => ({
+                  ...evt,
+                  status: calendarStatus(evt, new Set<string>(), new Set(state.discardedIds || [])),
+                }))
+              );
+              setDiscardedCalIds(state.discardedIds || []);
+              setCalendarRegisteredCount(state.registeredCount || 0);
+              setLastCalendarSync(state.syncedAt);
+            } catch {
+              // The user can still sync Calendar manually.
+            }
+          })();
+        }
+        await calendarInit.current;
+        setActiveUser(user);
+        await refreshFromServer();
+      } else {
+        resetCalendarState();
+        setUsers([]);
+        setProjects([]);
+        setTasks([]);
+        setEntries([]);
+        setTimer({ taskId: null, startTime: null });
+      }
+    },
+    [refreshFromServer, resetTaskOrder, resetCalendarState]
+  );
+
   const clearAuthenticatedUser = useCallback(() => {
+    resetCalendarState();
     setActiveUser(null);
-    localStorage.removeItem('tt_active_user');
-    localStorage.removeItem(DEMO_MODE_KEY);
+    resetTaskOrder();
     setTimer({ taskId: null, startTime: null });
-    localStorage.removeItem('tt_timer');
-  }, []);
+    localStorage.removeItem(DEMO_MODE_KEY);
+  }, [resetTaskOrder, resetCalendarState]);
 
-  // Enter a self-contained demo without Firebase/Google (for stakeholder previews).
-  const enterDemoMode = useCallback(() => {
-    const seed = buildDemoSeed();
-    saveUsers(seed.users);
-    saveProjects(seed.projects);
-    saveTasks(seed.tasks);
-    saveEntries(seed.entries);
-    saveCalendarEvents(seed.calendarEvents);
-    saveDiscardedCalIds([]);
-    saveSettings({ lockDays: 5, companyDomain: '' });
-    setActiveUser(DEMO_USER);
-    setLocalStorageItem('tt_active_user', DEMO_USER);
-    localStorage.setItem(DEMO_MODE_KEY, 'true');
-  }, []);
-
-  const addTeamMember = (
-    name: string,
-    email: string,
-    role: 'Admin' | 'Employee'
-  ): { success: boolean; error?: string } => {
-    const normalizedEmail = email.trim().toLowerCase();
-    if (!normalizedEmail || !name.trim()) {
-      return { success: false, error: 'Ingresa el nombre y el correo electrónico.' };
+  const enterDemoMode = useCallback(async () => {
+    const res = await api.devLogin('digital@theideasfactory.com.co');
+    if (res.user) {
+      await setSessionUser(res.user);
+      localStorage.setItem(DEMO_MODE_KEY, 'true');
     }
-    if (users.some((u) => u.email.toLowerCase() === normalizedEmail)) {
-      return { success: false, error: 'Ya existe un colaborador con este correo.' };
-    }
-    const newUser: User = {
-      id: `member-${Date.now()}`,
-      name: name.trim(),
-      email: normalizedEmail,
-      role,
-    };
-    saveUsers([...users, newUser]);
-    return { success: true };
-  };
+  }, [setSessionUser]);
 
-  const updateUserRole = (userId: string, role: 'Admin' | 'Employee') => {
-    const updatedUsers = users.map((u) => (u.id === userId ? { ...u, role } : u));
-    saveUsers(updatedUsers);
-    if (activeUser?.id === userId) {
-      const updatedActive = { ...activeUser, role };
-      setActiveUser(updatedActive);
-      setLocalStorageItem('tt_active_user', updatedActive);
-    }
-  };
+  const upsertAuthenticatedUser = useCallback(
+    (): { allowed: boolean; user?: User; error?: string } => {
+      return { allowed: true, user: activeUser || undefined };
+    },
+    [activeUser]
+  );
 
-  const removeTeamMember = (userId: string) => {
-    if (activeUser?.id === userId) return;
-    saveUsers(users.filter((u) => u.id !== userId));
-  };
+  const periods = usePeriods(activeUser?.id || null, () => {
+    const generation = calendarGeneration.current;
+    void api.calendarState().then((state) => {
+      if (generation !== calendarGeneration.current) return;
+      setCalendarEvents(
+        state.events.map((evt) => ({
+          ...evt,
+          status: calendarStatus(evt, new Set<string>(), new Set(state.discardedIds || [])),
+        }))
+      );
+      setDiscardedCalIds(state.discardedIds || []);
+      setCalendarRegisteredCount(state.registeredCount || 0);
+    }).catch(() => undefined);
+  });
 
-  // Calculate if entry date is locked (using America/Bogota today)
   const isEntryLocked = (dateStr: string): boolean => {
     if (!settings.lockDays || activeUser?.role === 'Admin') return false;
     const todayBogota = getBogotaDateString(0);
@@ -443,549 +432,607 @@ export const useTimeTrackStore = () => {
     const diffDays = Math.floor(
       (todayDate.getTime() - entryDate.getTime()) / (1000 * 60 * 60 * 24)
     );
-    return diffDays > settings.lockDays;
-  };
-
-  // Check for overlapping entries
-  const hasOverlappingEntry = (
-    userId: string,
-    date: string,
-    startTime: string,
-    endTime: string,
-    excludeId?: string
-  ): boolean => {
-    const toMinutes = (time: string) => {
-      const [h, m] = time.split(':').map(Number);
-      return h * 60 + m;
-    };
-
-    const newStart = toMinutes(startTime);
-    const newEnd = toMinutes(endTime);
-
-    return entries.some((entry) => {
-      if (entry.userId !== userId || entry.date !== date || entry.id === excludeId)
-        return false;
-      const existingStart = toMinutes(entry.startTime);
-      const existingEnd = toMinutes(entry.endTime);
-      return newStart < existingEnd && newEnd > existingStart;
-    });
-  };
-
-  // Timer actions
-  const startTimer = (taskId: string) => {
-    const task = tasks.find((t) => t.id === taskId);
-    if (!task) return;
-
-    const newTimer = {
-      taskId,
-      startTime: new Date().toISOString(),
-    };
-    setTimer(newTimer);
-    setLocalStorageItem('tt_timer', newTimer);
-  };
-
-  const stopTimer = (save: boolean = true, note: string = '') => {
-    if (!timer.taskId || !timer.startTime || !activeUser) return null;
-
-    const taskId = timer.taskId;
-    const startIso = timer.startTime;
-
-    const clearedTimer = { taskId: null, startTime: null };
-    setTimer(clearedTimer);
-    setLocalStorageItem('tt_timer', clearedTimer);
-
-    if (!save) return null;
-
-    const task = tasks.find((t) => t.id === taskId);
-    if (!task) return null;
-
-    const startDateObj = new Date(startIso);
-    const endDateObj = new Date();
-
-    const startTimeStr = getBogotaTimeString(startDateObj);
-    let endTimeStr = getBogotaTimeString(endDateObj);
-    const dateStr = getBogotaDateFromObj(startDateObj);
-
-    const durationMinutes = Math.max(
-      1,
-      Math.round((endDateObj.getTime() - startDateObj.getTime()) / 60000)
+    if (diffDays <= settings.lockDays) return false;
+    const now = Date.now();
+    return !periods.unlocks.some(
+      (u) => u.expiresAt > now && u.startDate <= dateStr && u.endDate >= dateStr
     );
-
-    // Ensure endTimeStr is at least 1 minute after startTimeStr when stopped in < 60s
-    if (endTimeStr <= startTimeStr) {
-      const [sh, sm] = startTimeStr.split(':').map(Number);
-      const nextTotal = Math.min(23 * 60 + 59, sh * 60 + sm + 1);
-      endTimeStr = `${String(Math.floor(nextTotal / 60)).padStart(2, '0')}:${String(
-        nextTotal % 60
-      ).padStart(2, '0')}`;
-    }
-
-    if (hasOverlappingEntry(activeUser.id, dateStr, startTimeStr, endTimeStr)) {
-      return {
-        error:
-          'El tiempo registrado se cruza con otra entrada existente. Por favor ingrésalo manualmente.',
-        suggested: {
-          projectId: task.projectId,
-          taskId,
-          date: dateStr,
-          startTime: startTimeStr,
-          endTime: endTimeStr,
-          durationMinutes,
-          note: note || `Registro temporizador: ${task.name}`,
-        },
-      };
-    }
-
-    const newEntry: TimeEntry = {
-      id: `entry-${Date.now()}`,
-      userId: activeUser.id,
-      projectId: task.projectId,
-      taskId,
-      date: dateStr,
-      startTime: startTimeStr,
-      endTime: endTimeStr,
-      durationMinutes,
-      note: note || `Seguimiento de temporizador para: ${task.name}`,
-      source: 'timer',
-    };
-
-    const updatedEntries = [newEntry, ...entries];
-    saveEntries(updatedEntries);
-    return newEntry;
   };
 
-  // Manual Time Entry Actions
-  const addTimeEntry = (
+  const timerBusy = useRef(false);
+  const startTimer = async (taskId: string): Promise<{ success: boolean; error?: string }> => {
+    const task = tasks.find((t) => t.id === taskId);
+    if (!task) return { success: false, error: 'Tarea no encontrada.' };
+    if (timerBusy.current) return { success: false, error: 'Espera a que termine el cambio de temporizador.' };
+    timerBusy.current = true;
+    try {
+      const res = await api.startTimer(taskId, task.projectId);
+      setTimer(res.timer);
+      if (res.stoppedEntry) {
+        const saved = res.stoppedEntry;
+        setEntries((prev) => [saved, ...prev.filter((e) => e.id !== saved.id)]);
+        await refreshFromServer().catch(() => undefined);
+      }
+      return { success: true };
+    } catch (e) {
+      await refreshFromServer().catch(() => undefined);
+      return {
+        success: false,
+        error: e instanceof ApiError ? e.message : 'No se pudo iniciar el temporizador.',
+      };
+    } finally {
+      timerBusy.current = false;
+    }
+  };
+
+  const timerRef = useRef(timer);
+  timerRef.current = timer;
+  useEffect(() => {
+    if (!activeUser?.id) return;
+    let cancelled = false;
+    const sync = async () => {
+      if (timerBusy.current) return;
+      try {
+        const res = await api.getTimer();
+        if (cancelled || timerBusy.current) return;
+        const prev = timerRef.current;
+        if (prev.taskId !== res.timer.taskId || prev.startTime !== res.timer.startTime) {
+          setTimer(res.timer);
+          await refreshFromServer().catch(() => undefined);
+        }
+      } catch {
+        // Keep the current state until the next sync.
+      }
+    };
+    const interval = setInterval(() => void sync(), 30000);
+    window.addEventListener('focus', sync);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+      window.removeEventListener('focus', sync);
+    };
+  }, [activeUser?.id, refreshFromServer]);
+
+  const stopTimer = async (save: boolean = true, note: string = '') => {
+    if (!timer.taskId || !timer.startTime || !activeUser) return null;
+    try {
+      const res = await api.stopTimer(note, save);
+      setTimer(res.timer);
+      if (res.entry) {
+        setEntries((prev) => [res.entry!, ...prev]);
+        await refreshFromServer().catch(() => undefined);
+        return res.entry;
+      }
+      if (res.error && res.suggested) {
+        const task = tasks.find((t) => t.id === timer.taskId);
+        return {
+          error: res.error,
+          suggested: {
+            projectId: res.suggested.projectId || task?.projectId || '',
+            taskId: res.suggested.taskId || timer.taskId,
+            date: res.suggested.date,
+            startTime: res.suggested.startTime,
+            endTime: res.suggested.endTime,
+            durationMinutes: 0,
+            note: note || '',
+          },
+        };
+      }
+      return null;
+    } catch (e) {
+      const msg = e instanceof ApiError ? e.message : 'Error al detener temporizador';
+      return { error: msg };
+    }
+  };
+
+  const addTimeEntry = async (
     entryData: Omit<TimeEntry, 'id' | 'durationMinutes'>
-  ): { success: boolean; error?: string } => {
-    const toMinutes = (time: string) => {
-      const [h, m] = time.split(':').map(Number);
-      return h * 60 + m;
-    };
-
-    const start = toMinutes(entryData.startTime);
-    const end = toMinutes(entryData.endTime);
-
-    if (end <= start) {
+  ): Promise<{ success: boolean; error?: string }> => {
+    try {
+      const res = await api.createEntry(entryData);
+      if (res.entry) {
+        setEntries((prev) => [res.entry, ...prev]);
+        if (
+          !entryData.taskId ||
+          !tasks.some((t) => t.id === res.entry.taskId && t.assignedTo)
+        ) {
+          await refreshFromServer().catch(() => undefined);
+        }
+        if (entryData.calendarEventId) {
+          setCalendarEvents((prev) =>
+            prev.map((c) =>
+              c.id === entryData.calendarEventId
+                ? { ...c, status: 'confirmed' as const }
+                : c
+            )
+          );
+        }
+      }
+      return { success: true };
+    } catch (e) {
       return {
         success: false,
-        error: 'La hora de fin debe ser posterior a la hora de inicio.',
+        error: e instanceof ApiError ? e.message : 'No se pudo guardar',
       };
     }
-
-    if (isEntryLocked(entryData.date)) {
-      return {
-        success: false,
-        error:
-          'Este período está cerrado. No puedes agregar registros con más de ' +
-          settings.lockDays +
-          ' días de antigüedad.',
-      };
-    }
-
-    if (
-      hasOverlappingEntry(
-        entryData.userId,
-        entryData.date,
-        entryData.startTime,
-        entryData.endTime
-      )
-    ) {
-      return {
-        success: false,
-        error:
-          'Ya existe una entrada de tiempo para este usuario que se cruza con este horario.',
-      };
-    }
-
-    const durationMinutes = end - start;
-
-    const newEntry: TimeEntry = {
-      ...entryData,
-      id: `entry-${Date.now()}`,
-      durationMinutes,
-    };
-
-    saveEntries([newEntry, ...entries]);
-
-    // If linked to a calendar event, mark that calendar event confirmed to avoid duplicates
-    if (entryData.calendarEventId) {
-      const updatedCal = calendarEvents.map((c) =>
-        c.id === entryData.calendarEventId
-          ? { ...c, status: 'confirmed' as const }
-          : c
-      );
-      saveCalendarEvents(updatedCal);
-    }
-
-    return { success: true };
   };
 
-  const updateTimeEntry = (
+  const updateTimeEntry = async (
     id: string,
     updatedData: Partial<TimeEntry>
-  ): { success: boolean; error?: string } => {
-    const entry = entries.find((e) => e.id === id);
-    if (!entry) return { success: false, error: 'Entrada no encontrada.' };
-
-    if (
-      isEntryLocked(entry.date) ||
-      (updatedData.date && isEntryLocked(updatedData.date))
-    ) {
-      return {
-        success: false,
-        error: 'Esta entrada está bloqueada y no puede ser editada.',
-      };
-    }
-
-    const finalDate = updatedData.date || entry.date;
-    const finalStart = updatedData.startTime || entry.startTime;
-    const finalEnd = updatedData.endTime || entry.endTime;
-
-    const toMinutes = (time: string) => {
-      const [h, m] = time.split(':').map(Number);
-      return h * 60 + m;
-    };
-
-    const start = toMinutes(finalStart);
-    const end = toMinutes(finalEnd);
-
-    if (end <= start) {
-      return {
-        success: false,
-        error: 'La hora de fin debe ser posterior a la hora de inicio.',
-      };
-    }
-
-    if (hasOverlappingEntry(entry.userId, finalDate, finalStart, finalEnd, id)) {
-      return {
-        success: false,
-        error: 'Esta edición genera un cruce con otra entrada existente.',
-      };
-    }
-
-    const durationMinutes = end - start;
-
-    const updatedEntries = entries.map((e) => {
-      if (e.id === id) {
-        return {
-          ...e,
-          ...updatedData,
-          durationMinutes,
-        };
+  ): Promise<{ success: boolean; error?: string }> => {
+    try {
+      const res = await api.updateEntry(id, updatedData);
+      if (res.entry) {
+        setEntries((prev) =>
+          prev.map((e) => (e.id === id ? res.entry : e))
+        );
+        if (updatedData.taskId === '') {
+          await refreshFromServer().catch(() => undefined);
+        }
       }
-      return e;
-    });
-
-    saveEntries(updatedEntries);
-    return { success: true };
+      return { success: true };
+    } catch (e) {
+      return {
+        success: false,
+        error: e instanceof ApiError ? e.message : 'No se pudo actualizar',
+      };
+    }
   };
 
-  const deleteTimeEntry = (id: string): { success: boolean; error?: string } => {
-    const entry = entries.find((e) => e.id === id);
-    if (!entry) return { success: false, error: 'Entrada no encontrada.' };
-
-    if (isEntryLocked(entry.date)) {
+  const deleteTimeEntry = async (
+    id: string
+  ): Promise<{ success: boolean; error?: string }> => {
+    try {
+      await api.deleteEntry(id);
+      setEntries((prev) => prev.filter((e) => e.id !== id));
+      return { success: true };
+    } catch (e) {
       return {
+        success: false,
+        error: e instanceof ApiError ? e.message : 'No se pudo eliminar',
+      };
+    }
+  };
+
+  const syncGoogleCalendar = useCallback(async (): Promise<{
+    success: boolean;
+    count?: number;
+    events?: CalendarEvent[];
+    authExpired?: boolean;
+    error?: string;
+  }> => {
+    const generation = calendarGeneration.current;
+    try {
+      await calendarInit.current;
+      const res = await api.calendarSuggestions();
+      if (!Array.isArray(res.events)) {
+        return {
+          success: false,
+          error: 'Respuesta inesperada del servidor al sincronizar calendario.',
+        };
+      }
+      if (generation !== calendarGeneration.current) {
+        return { success: false, error: 'La sesión cambió.' };
+      }
+      const discarded = new Set(
+        res.discardedIds ||
+          res.events.filter((evt) => evt.status === 'discarded').map((evt) => evt.id)
+      );
+      const logged = new Set(
+        entries.map((e) => e.calendarEventId).filter(Boolean) as string[]
+      );
+      const events = res.events.map((evt) => ({
+        ...evt,
+        status: calendarStatus(evt, logged, discarded),
+      }));
+      setDiscardedCalIds([...discarded]);
+      setCalendarRegisteredCount(res.registeredCount || 0);
+      setCalendarEvents(events);
+      setLastCalendarSync(res.syncedAt);
+      return { success: true, count: events.length + (res.registeredCount || 0), events };
+    } catch (e) {
+      const msg = e instanceof ApiError ? e.message : 'Error de sincronización';
+      if (
+        (e instanceof ApiError && (e.needsGoogleAuth || e.status === 401)) ||
+        msg.includes('Google')
+      ) {
+        return { success: false, authExpired: true, error: msg };
+      }
+      return { success: false, error: msg };
+    }
+  }, [entries]);
+
+  const confirmCalendarSuggestion = async (
+    eventId: string,
+    customNote?: string,
+    projectId?: string,
+    taskId?: string
+  ): Promise<{ success: boolean; error?: string }> => {
+    const evt = calendarEvents.find((e) => e.id === eventId);
+    if (!evt || !activeUser) {
+      return { success: false, error: 'Evento no encontrado.' };
+    }
+    const pId = projectId || evt.matchedProjectId;
+    // An explicitly empty selection means General; do not fall back to the suggested task.
+    const tId =
+      taskId !== undefined
+        ? taskId
+        : pId === evt.matchedProjectId
+          ? evt.matchedTaskId || ''
+          : '';
+    if (!pId) {
+      return {
+        success: false,
+        error: 'Selecciona proyecto antes de confirmar.',
+      };
+    }
+    try {
+      const res = await api.confirmCalendar({
+        eventId: evt.id,
+        projectId: pId,
+        taskId: tId,
+        date: evt.date,
+        startTime: evt.startTime,
+        endTime: evt.endTime,
+        title: evt.title,
+        note: customNote || `Sincronizado de Calendar: ${evt.title}`,
+      });
+      if (res.entry) {
+        setEntries((prev) => [res.entry, ...prev]);
+        setCalendarEvents((prev) =>
+          prev.map((c) =>
+            c.id === eventId ? { ...c, status: 'confirmed' as const } : c
+          )
+        );
+        if (!tId || !tasks.some((t) => t.id === res.entry.taskId && t.assignedTo)) {
+          await refreshFromServer().catch(() => undefined);
+        }
+      }
+      return { success: true };
+    } catch (e) {
+      return {
+        success: false,
+        error: e instanceof ApiError ? e.message : 'No se pudo confirmar',
+      };
+    }
+  };
+
+  const changeDiscardedCalendarEvents = async (
+    action: 'discard' | 'restore' | 'restoreAll',
+    eventId?: string
+  ): Promise<{ success: boolean; error?: string }> => {
+    const generation = calendarGeneration.current;
+    try {
+      const res =
+        action === 'discard'
+          ? await api.discardCalendarEvents([eventId!])
+          : await api.restoreCalendarEvents(action === 'restoreAll' ? undefined : eventId!);
+      if (generation !== calendarGeneration.current) return { success: false };
+      const discarded = new Set(res.discardedIds);
+      setDiscardedCalIds(res.discardedIds);
+      setCalendarEvents((prev) =>
+        prev.map((e) =>
+          e.status === 'confirmed'
+            ? e
+            : {
+                ...e,
+                status: discarded.has(e.id)
+                  ? ('discarded' as const)
+                  : e.status === 'discarded'
+                    ? e.matchedProjectId
+                      ? ('pending' as const)
+                      : ('unmatched' as const)
+                    : e.status,
+              }
+        )
+      );
+      return { success: true };
+    } catch (e) {
+      return {
+        success: false,
+        error: e instanceof ApiError ? e.message : 'No se pudo actualizar el evento.',
+      };
+    }
+  };
+
+  const refreshCalendarState = async (generation: number) => {
+    try {
+      const state = await api.calendarState();
+      if (generation === calendarGeneration.current) {
+        setCalendarEvents(
+          state.events.map((evt) => ({
+            ...evt,
+            status: calendarStatus(evt, new Set<string>(), new Set(state.discardedIds || [])),
+          }))
+        );
+        setDiscardedCalIds(state.discardedIds || []);
+        setCalendarRegisteredCount(state.registeredCount || 0);
+      }
+    } catch {
+      // The list refreshes on the next load.
+    }
+  };
+
+  const confirmCalendarBatch = async (
+    events: CalendarBatchEvent[],
+    options: { dryRun?: boolean; label?: string } = {}
+  ): Promise<{ success: boolean; error?: string; result?: CalendarConfirmBatchResult }> => {
+    const generation = calendarGeneration.current;
+    try {
+      const result = await api.confirmCalendarBatch(events, options);
+      if (generation !== calendarGeneration.current) return { success: false };
+      if (!options.dryRun) {
+        await refreshFromServer().catch(() => undefined);
+        await refreshCalendarState(generation);
+      }
+      return { success: true, result };
+    } catch (e) {
+      return {
+        success: false,
+        error: e instanceof ApiError ? e.message : 'No se pudieron confirmar los eventos.',
+      };
+    }
+  };
+
+  const undoCalendarBatch = async (
+    batchId: string
+  ): Promise<{ success: boolean; alreadyUndone?: boolean; error?: string; removed?: number; locked?: number }> => {
+    const generation = calendarGeneration.current;
+    try {
+      const res = await api.undoCalendarBatch(batchId);
+      await refreshFromServer().catch(() => undefined);
+      await refreshCalendarState(generation);
+      if (res.alreadyUndone || res.status === 'already_undone') return { success: false, alreadyUndone: true };
+      return { success: true, removed: res.removed, locked: res.locked };
+    } catch (e) {
+      if (
+        e instanceof ApiError &&
+        (e.status === 404 ||
+          (e.status === 409 && /ya se deshizo|already[_ ]undone/i.test(e.message)))
+      ) {
+        await refreshFromServer().catch(() => undefined);
+        await refreshCalendarState(generation);
+        return { success: false, alreadyUndone: true };
+      }
+      return { success: false, error: e instanceof ApiError ? e.message : 'No se pudo deshacer el lote.' };
+    }
+  };
+
+  const decideLegacyMatch = async (
+    eventId: string,
+    decision: 'link' | 'register',
+    entryId?: string
+  ): Promise<{ success: boolean; error?: string }> => {
+    const generation = calendarGeneration.current;
+    try {
+      await api.decideLegacyMatch(eventId, decision, entryId);
+      await refreshFromServer().catch(() => undefined);
+      await refreshCalendarState(generation);
+      return { success: true };
+    } catch (e) {
+      return { success: false, error: e instanceof ApiError ? e.message : 'No se pudo guardar la decisión.' };
+    }
+  };
+
+  const discardCalendarSuggestion = (eventId: string) =>
+    changeDiscardedCalendarEvents('discard', eventId);
+  const restoreCalendarSuggestion = (eventId: string) =>
+    changeDiscardedCalendarEvents('restore', eventId);
+  const restoreAllCalendarSuggestions = () => changeDiscardedCalendarEvents('restoreAll');
+
+  const addTask = async (taskData: Omit<Task, 'id'>) => {
+    await api.addTask({
+      projectId: taskData.projectId,
+      name: taskData.name,
+      status: taskData.status,
+      assigneeId: taskData.assignedTo,
+      estimatedHours: taskData.estimatedHours,
+    });
+    await refreshFromServer();
+  };
+
+  const updateTask = async (id: string, updatedData: Partial<Task>) => {
+    await api.updateTask(id, updatedData);
+    await refreshFromServer();
+  };
+
+  const changeTaskStatus = async (
+    id: string,
+    status: Task['status']
+  ): Promise<{ success: boolean; error?: string }> => {
+    const task = tasks.find((t) => t.id === id);
+    if (!task) return { success: false, error: 'Tarea no encontrada.' };
+    if (pendingTaskStatuses.current.has(id)) {
+      return { success: false, error: 'Espera a que se guarde el cambio anterior.' };
+    }
+    if (task.status === status) return { success: true };
+
+    const previous = task.status;
+    pendingTaskStatuses.current.set(id, status);
+    taskStatusChanges.current.set(id, {
+      revision: ++taskStatusRevision.current,
+      status,
+    });
+    setTasks((prev) => prev.map((t) => (t.id === id ? { ...t, status } : t)));
+
+    let next = status;
+    let result: { success: boolean; error?: string } = { success: true };
+    try {
+      const response = await api.updateTask(id, { status });
+      if (!response.ok || response.task?.status !== status) {
+        throw new Error('El servidor no confirmó el cambio de estado.');
+      }
+    } catch (e) {
+      next = previous;
+      result = {
         success: false,
         error:
-          'No se puede eliminar una entrada que pertenece a un periodo bloqueado.',
+          e instanceof Error && e.message
+            ? e.message
+            : 'Error de conexión. Inténtalo de nuevo.',
       };
     }
-
-    const updatedEntries = entries.filter((e) => e.id !== id);
-    saveEntries(updatedEntries);
-    return { success: true };
+    pendingTaskStatuses.current.delete(id);
+    taskStatusChanges.current.set(id, {
+      revision: ++taskStatusRevision.current,
+      status: next,
+    });
+    setTasks((prev) => prev.map((t) => (t.id === id ? { ...t, status: next } : t)));
+    return result;
   };
 
-  // Match "[Project Name] Task Name" against current projects & tasks
-  const matchEventList = useCallback(
-    (
-      eventsList: CalendarEvent[],
-      currentProjects: Project[],
-      currentTasks: Task[],
-      currentEntries: TimeEntry[],
-      currentDiscarded: string[]
-    ): CalendarEvent[] => {
-      const loggedCalIds = new Set(
-        currentEntries
-          .map((e) => e.calendarEventId)
-          .filter((id): id is string => Boolean(id))
-      );
-      const discardedSet = new Set(currentDiscarded);
+  const reorderTasks = (
+    task: Task,
+    status: Task['status'],
+    orderedTaskIds: string[]
+  ): Promise<{ success: boolean; error?: string }> => {
+    const session = taskOrderSession.current;
+    const operation: OrderOperation = { orderedTaskIds };
+    pendingTaskOrders.current.push(operation);
+    taskOrderRevision.current++;
+    publishTaskOrder();
 
-      return eventsList.map((evt) => {
-        let matchedProjectId: string | undefined;
-        let matchedTaskId: string | undefined;
+    const changingStatus = task.status !== status;
+    const statusChange = changingStatus
+      ? changeTaskStatus(task.id, status)
+      : Promise.resolve({ success: true } as { success: boolean; error?: string });
 
-        const match = evt.title.match(/^\[([^\]]+)\]\s*(.+)$/);
-        if (match) {
-          const projName = match[1].trim().toLowerCase();
-          const taskName = match[2].trim().toLowerCase();
-
-          const matchedProj = currentProjects.find(
-            (p) => p.name.toLowerCase() === projName
-          );
-          if (matchedProj) {
-            matchedProjectId = matchedProj.id;
-            const matchedTask = currentTasks.find(
-              (t) =>
-                t.projectId === matchedProj.id &&
-                t.name.toLowerCase() === taskName
-            );
-            matchedTaskId = matchedTask?.id;
-          }
-        }
-
-        let status: 'pending' | 'confirmed' | 'discarded' = evt.status;
-        if (loggedCalIds.has(evt.id)) {
-          status = 'confirmed';
-        } else if (discardedSet.has(evt.id)) {
-          status = 'discarded';
-        } else {
-          status = 'pending';
-        }
-
-        return {
-          ...evt,
-          matchedProjectId,
-          matchedTaskId,
-          status,
-        };
-      });
-    },
-    []
-  );
-
-  // Re-evaluate auto-matching whenever projects, tasks, or entries change
-  useEffect(() => {
-    if (calendarEvents.length > 0) {
-      const rematched = matchEventList(
-        calendarEvents,
-        projects,
-        tasks,
-        entries,
-        discardedCalIds
-      );
-      const changed =
-        JSON.stringify(rematched) !== JSON.stringify(calendarEvents);
-      if (changed) {
-        saveCalendarEvents(rematched);
-      }
-    }
-  }, [projects, tasks, entries, discardedCalIds]);
-
-  // Real Google Calendar Sync (also auto-extracts [Proyecto] Tarea into Tasks when project exists)
-  const syncGoogleCalendar = useCallback(
-    async (
-      accessToken: string
-    ): Promise<{
-      success: boolean;
-      count?: number;
-      extractedTasks?: number;
-      authExpired?: boolean;
-      error?: string;
-    }> => {
+    const run = async (): Promise<{ success: boolean; error?: string }> => {
+      let savedStatus = false;
       try {
-        const minDate = getBogotaDateString(-7);
-        const maxDate = getBogotaDateString(7);
-        const timeMinIso = `${minDate}T00:00:00-05:00`;
-        const timeMaxIso = `${maxDate}T23:59:59-05:00`;
-
-        const rawEvents = await fetchGoogleCalendarEvents(
-          accessToken,
-          timeMinIso,
-          timeMaxIso
-        );
-
-        const baseEvents: CalendarEvent[] = rawEvents.map((evt) => ({
-          id: evt.id,
-          title: evt.title,
-          date: evt.date,
-          startTime: evt.startTime,
-          endTime: evt.endTime,
-          status: 'pending',
-        }));
-
-        const currentProjects = getLocalStorageItem<Project[]>('tt_projects', []);
-        const currentTasks = getLocalStorageItem<Task[]>('tt_tasks', []);
-        const currentEntries = getLocalStorageItem<TimeEntry[]>('tt_entries', []);
-        const currentDiscarded = getLocalStorageItem<string[]>(
-          'tt_discarded_calendar_ids',
-          []
-        );
-        const currentActiveUser = getLocalStorageItem<User | null>(
-          'tt_active_user',
-          null
-        );
-
-        const toMinutes = (t: string) => {
-          const [h, m] = t.split(':').map(Number);
-          return h * 60 + m;
+        const changed = await statusChange;
+        if (!changed.success) {
+          return {
+            success: false,
+            error:
+              'No se pudo cambiar el estado: ' +
+              (changed.error || 'Inténtalo de nuevo.'),
+          };
+        }
+        savedStatus = changingStatus;
+        if (session !== taskOrderSession.current) {
+          return { success: false };
+        }
+        const response = await api.reorderTasks(status, orderedTaskIds);
+        if (!response.ok) {
+          throw new Error('El servidor no confirmó el nuevo orden.');
+        }
+        if (session === taskOrderSession.current) {
+          const confirmed = { ...confirmedTaskOrder.current };
+          (response.orderedTaskIds || orderedTaskIds).forEach((id, index) => {
+            confirmed[id] = index;
+          });
+          confirmedTaskOrder.current = confirmed;
+        }
+        return { success: true };
+      } catch (e) {
+        const detail =
+          e instanceof Error && e.message
+            ? e.message
+            : 'Error de conexión. Inténtalo de nuevo.';
+        return {
+          success: false,
+          error: savedStatus
+            ? 'El estado cambió, pero no se pudo guardar el orden: ' + detail
+            : 'No se pudo guardar el orden: ' + detail,
         };
-
-        // Auto-extract tasks from events matching "[Project] Task" when project exists
-        let extractedTasks = 0;
-        const nextTasks = [...currentTasks];
-        for (const evt of baseEvents) {
-          const match = evt.title.match(/^\[([^\]]+)\]\s*(.+)$/);
-          if (!match) continue;
-          const projName = match[1].trim().toLowerCase();
-          const taskName = match[2].trim();
-          if (!taskName) continue;
-
-          const matchedProj = currentProjects.find(
-            (p) => p.name.toLowerCase() === projName
+      } finally {
+        if (session === taskOrderSession.current) {
+          pendingTaskOrders.current = pendingTaskOrders.current.filter(
+            (item) => item !== operation
           );
-          if (!matchedProj) continue;
-
-          const existingTask = nextTasks.find(
-            (t) =>
-              t.projectId === matchedProj.id &&
-              t.name.trim().toLowerCase() === taskName.toLowerCase()
-          );
-          if (!existingTask) {
-            const mins = Math.max(
-              30,
-              toMinutes(evt.endTime) - toMinutes(evt.startTime)
-            );
-            nextTasks.push({
-              id: `task-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-              projectId: matchedProj.id,
-              name: taskName,
-              description: `Extraída automáticamente de Google Calendar (${evt.date} ${evt.startTime}-${evt.endTime})`,
-              estimatedHours: Number((mins / 60).toFixed(1)),
-              assignedTo: currentActiveUser?.id || '',
-              status: 'To do',
-              dueDate: evt.date,
-            });
-            extractedTasks++;
-          }
+          taskOrderRevision.current++;
+          publishTaskOrder();
         }
-
-        if (extractedTasks > 0) {
-          saveTasks(nextTasks);
-        }
-
-        const matched = matchEventList(
-          baseEvents,
-          currentProjects,
-          nextTasks,
-          currentEntries,
-          currentDiscarded
-        );
-
-        saveCalendarEvents(matched);
-        const syncTimestamp = new Date().toISOString();
-        setLastCalendarSync(syncTimestamp);
-        localStorage.setItem('tt_last_calendar_sync', syncTimestamp);
-
-        return { success: true, count: matched.length, extractedTasks };
-      } catch (err: unknown) {
-        if (err instanceof GoogleAuthExpiredError) {
-          return { success: false, authExpired: true, error: err.message };
-        }
-        const message =
-          err instanceof Error
-            ? err.message
-            : 'No se pudo sincronizar Google Calendar.';
-        return { success: false, error: message };
       }
-    },
-    [matchEventList]
-  );
+    };
 
-  // Sync / Suggestion confirmations
-  const confirmCalendarSuggestion = (
-    eventId: string,
-    customNote?: string
-  ): { success: boolean; error?: string } => {
-    const evt = calendarEvents.find((e) => e.id === eventId);
-    if (!evt || !activeUser)
-      return { success: false, error: 'Evento no encontrado.' };
+    const result = taskOrderQueue.current.then(run, run);
+    taskOrderQueue.current = result.then(
+      () => undefined,
+      () => undefined
+    );
+    return result;
+  };
 
-    if (!evt.matchedProjectId || !evt.matchedTaskId) {
+  const deleteTask = async (
+    id: string
+  ): Promise<{ success: boolean; error?: string }> => {
+    try {
+      await api.deleteTask(id);
+      const remaining = { ...confirmedTaskOrder.current };
+      delete remaining[id];
+      confirmedTaskOrder.current = remaining;
+      publishTaskOrder();
+      await refreshFromServer();
+      return { success: true };
+    } catch (e) {
       return {
         success: false,
-        error: 'El evento no tiene un proyecto o tarea asociado para confirmar.',
+        error: e instanceof ApiError ? e.message : 'No se pudo eliminar la tarea.',
       };
     }
+  };
 
-    if (entries.some((e) => e.calendarEventId === evt.id)) {
+  const addProject = async (projData: Omit<Project, 'id' | 'active'>) => {
+    await api.addProject({
+      name: projData.name,
+      client: projData.client,
+      color: projData.color,
+    });
+    await refreshFromServer();
+  };
+
+  const updateProject = async (id: string, updatedData: Partial<Project>) => {
+    await api.updateProject(id, updatedData);
+    await refreshFromServer();
+  };
+
+  const deleteProject = async (id: string) => {
+    await api.deleteProject(id);
+    await refreshFromServer();
+  };
+
+  const addTeamMember = async (
+    name: string,
+    email: string,
+    role: 'Admin' | 'Employee'
+  ): Promise<{ success: boolean; error?: string }> => {
+    try {
+      await api.addUser({ name, email, role });
+      await refreshFromServer();
+      return { success: true };
+    } catch (e) {
       return {
         success: false,
-        error: 'Este evento de calendario ya fue registrado previamente.',
+        error: e instanceof ApiError ? e.message : 'Error al agregar',
       };
     }
-
-    return addTimeEntry({
-      userId: activeUser.id,
-      projectId: evt.matchedProjectId,
-      taskId: evt.matchedTaskId,
-      date: evt.date,
-      startTime: evt.startTime,
-      endTime: evt.endTime,
-      note: customNote || `Sincronizado de Calendar: ${evt.title}`,
-      source: 'calendar',
-      calendarEventId: evt.id,
-    });
   };
 
-  const discardCalendarSuggestion = (eventId: string) => {
-    const nextDiscarded = Array.from(new Set([...discardedCalIds, eventId]));
-    saveDiscardedCalIds(nextDiscarded);
-    const updatedEvents = calendarEvents.map((e) => {
-      if (e.id === eventId) return { ...e, status: 'discarded' as const };
-      return e;
-    });
-    saveCalendarEvents(updatedEvents);
+  const updateUserRole = async (userId: string, role: 'Admin' | 'Employee') => {
+    await api.updateUserRole(userId, role);
+    await refreshFromServer();
+    if (activeUser?.id === userId) {
+      setActiveUser((u) => (u ? { ...u, role } : u));
+    }
   };
 
-  // Tasks CRUD
-  const addTask = (taskData: Omit<Task, 'id'>) => {
-    const newTask: Task = {
-      ...taskData,
-      id: `task-${Date.now()}`,
-    };
-    const updatedTasks = [...tasks, newTask];
-    saveTasks(updatedTasks);
-    return newTask;
+  const removeTeamMember = async (userId: string) => {
+    if (activeUser?.id === userId) return;
+    await api.removeUser(userId);
+    await refreshFromServer();
   };
 
-  const updateTask = (id: string, updatedData: Partial<Task>) => {
-    const updatedTasks = tasks.map((t) =>
-      t.id === id ? { ...t, ...updatedData } : t
-    );
-    saveTasks(updatedTasks);
+  const saveSettings = async (newSettings: SystemSettings) => {
+    if (activeUser?.role === 'Admin') {
+      await api.patchSettings(newSettings);
+    }
+    setSettings(newSettings);
   };
 
-  const deleteTask = (id: string) => {
-    saveTasks(tasks.filter((t) => t.id !== id));
-  };
-
-  // Projects CRUD
-  const addProject = (projData: Omit<Project, 'id' | 'active'>) => {
-    const newProj: Project = {
-      ...projData,
-      id: `proj-${Date.now()}`,
-      active: true,
-    };
-    saveProjects([...projects, newProj]);
-    return newProj;
-  };
-
-  const updateProject = (id: string, updatedData: Partial<Project>) => {
-    saveProjects(
-      projects.map((p) => (p.id === id ? { ...p, ...updatedData } : p))
-    );
-  };
-
-  const deleteProject = (id: string) => {
-    saveProjects(projects.filter((p) => p.id !== id));
-    saveTasks(tasks.filter((t) => t.projectId !== id));
-  };
-
-  const importProjectsAndTasksFromSheet = (
+  const importProjectsAndTasksFromSheet = async (
     incomingProjects: Array<{
       name: string;
       client: string;
@@ -996,154 +1043,95 @@ export const useTimeTrackStore = () => {
       projectName: string;
       name: string;
       description: string;
-      estimatedHours: number;
+      estimatedHours: number | null;
       assigneeEmail?: string;
     }> = []
-  ): {
-    addedProjects: number;
-    updatedProjects: number;
-    addedTasks: number;
-  } => {
-    const nextProjects = [...projects];
-    let addedProjects = 0;
-    let updatedProjects = 0;
-
-    const projectByName = new Map<string, Project>();
-    for (const p of nextProjects) {
-      projectByName.set(p.name.trim().toLowerCase(), p);
-    }
-
-    for (const item of incomingProjects) {
-      const key = item.name.trim().toLowerCase();
-      if (!key) continue;
-      const existing = projectByName.get(key);
-      if (existing) {
-        const idx = nextProjects.findIndex((p) => p.id === existing.id);
-        const updated: Project = {
-          ...existing,
-          name: item.name.trim(),
-          client: item.client.trim() || existing.client,
-          color: item.color || existing.color,
-          active: item.active,
-        };
-        if (idx >= 0) nextProjects[idx] = updated;
-        projectByName.set(key, updated);
-        updatedProjects++;
-      } else {
-        const created: Project = {
-          id: `proj-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-          name: item.name.trim(),
-          client: item.client.trim() || 'General',
-          color: item.color || 'emerald',
-          active: item.active,
-        };
-        nextProjects.push(created);
-        projectByName.set(key, created);
-        addedProjects++;
+  ) => {
+    const rows: Array<{ Client: string; Project: string; Task: string; estimatedHours?: number | null }> = [];
+    const projectKeys = new Set<string>();
+    for (const p of incomingProjects) {
+      const key = `${p.client}::${p.name}`;
+      if (!projectKeys.has(key)) {
+        projectKeys.add(key);
+        rows.push({ Client: p.client, Project: p.name, Task: '' });
       }
     }
-
-    saveProjects(nextProjects);
-
-    let addedTasks = 0;
-    if (incomingTasks.length > 0) {
-      const nextTasks = [...tasks];
-      const defaultAssigneeId = activeUser?.id || users[0]?.id || '';
-
-      for (const t of incomingTasks) {
-        const proj = projectByName.get(t.projectName.trim().toLowerCase());
-        if (!proj || !t.name.trim()) continue;
-
-        const alreadyExists = nextTasks.some(
-          (existing) =>
-            existing.projectId === proj.id &&
-            existing.name.trim().toLowerCase() === t.name.trim().toLowerCase()
-        );
-        if (alreadyExists) continue;
-
-        let assignedId = defaultAssigneeId;
-        if (t.assigneeEmail) {
-          const matchedUser = users.find(
-            (u) => u.email.toLowerCase() === t.assigneeEmail!.trim().toLowerCase()
-          );
-          if (matchedUser) assignedId = matchedUser.id;
-        }
-
-        nextTasks.push({
-          id: `task-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-          projectId: proj.id,
-          name: t.name.trim(),
-          description: t.description.trim(),
-          estimatedHours: t.estimatedHours > 0 ? t.estimatedHours : 8,
-          assignedTo: assignedId,
-          status: 'To do',
-        });
-        addedTasks++;
-      }
-      saveTasks(nextTasks);
+    for (const t of incomingTasks) {
+      const proj = incomingProjects.find(
+        (p) => p.name.toLowerCase() === t.projectName.toLowerCase()
+      );
+      rows.push({
+        Client: proj?.client || 'General',
+        Project: t.projectName,
+        Task: t.name,
+        estimatedHours: t.estimatedHours ?? null,
+      });
     }
-
-    return { addedProjects, updatedProjects, addedTasks };
+    const res = await api.importCatalog(rows);
+    await refreshFromServer();
+    return {
+      addedProjects: res.projectsUpserted,
+      updatedProjects: 0,
+      addedTasks: res.tasksAdded,
+    };
   };
 
-  const extractTasksFromCalendarEvents = (
+  const importCatalogFile = async (csv: string) => {
+    const res = await api.importCatalogCsv(csv);
+    await refreshFromServer();
+    return res;
+  };
+
+  const extractTasksFromCalendarEvents = async (
     selections: Array<{
       eventId: string;
       projectId: string;
       taskName: string;
-      estimatedHours: number;
+      estimatedHours: number | null;
       dueDate?: string;
       description?: string;
+      calendarTitle?: string;
     }>
-  ): { created: number; skipped: number } => {
-    const nextTasks = [...tasks];
+  ): Promise<{ created: number; skipped: number }> => {
     let created = 0;
     let skipped = 0;
-    const assigneeId = activeUser?.id || users[0]?.id || '';
-
     for (const sel of selections) {
-      const cleanName = sel.taskName.trim();
-      if (!cleanName || !sel.projectId) {
+      if (!sel.taskName.trim() || !sel.projectId) {
         skipped++;
         continue;
       }
-
-      const exists = nextTasks.some(
-        (t) =>
-          t.projectId === sel.projectId &&
-          t.name.trim().toLowerCase() === cleanName.toLowerCase()
-      );
-      if (exists) {
+      try {
+        const res = await api.addTask({
+          projectId: sel.projectId,
+          name: sel.taskName.trim(),
+          estimatedHours: sel.estimatedHours,
+          assigneeId: activeUser?.id,
+          calendarTitle: sel.calendarTitle,
+        });
+        if (res?.existed) skipped++;
+        else created++;
+      } catch {
         skipped++;
-        continue;
       }
-
-      nextTasks.push({
-        id: `task-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        projectId: sel.projectId,
-        name: cleanName,
-        description: sel.description || 'Extraída de Google Calendar',
-        estimatedHours: sel.estimatedHours > 0 ? sel.estimatedHours : 1,
-        assignedTo: assigneeId,
-        status: 'To do',
-        dueDate: sel.dueDate,
-      });
-      created++;
     }
-
-    if (created > 0) {
-      saveTasks(nextTasks);
-    }
-
+    if (created > 0) await refreshFromServer();
     return { created, skipped };
   };
 
+  const setCalendarConnectedState = (connected: boolean) => {
+    setIsCalendarConnected(connected);
+  };
+
   return {
+    periods,
     users,
     projects,
     tasks,
+    taskOrder,
     entries,
     calendarEvents,
+    discardedCalIds,
+    calendarRegisteredCount,
     settings,
     activeUser,
     timer,
@@ -1153,6 +1141,8 @@ export const useTimeTrackStore = () => {
     upsertAuthenticatedUser,
     clearAuthenticatedUser,
     enterDemoMode,
+    setSessionUser,
+    refreshFromServer,
     addTeamMember,
     updateUserRole,
     removeTeamMember,
@@ -1163,13 +1153,21 @@ export const useTimeTrackStore = () => {
     deleteTimeEntry,
     confirmCalendarSuggestion,
     discardCalendarSuggestion,
+    restoreCalendarSuggestion,
+    restoreAllCalendarSuggestions,
+    confirmCalendarBatch,
+    undoCalendarBatch,
+    decideLegacyMatch,
     addTask,
     updateTask,
+    changeTaskStatus,
+    reorderTasks,
     deleteTask,
     addProject,
     updateProject,
     deleteProject,
     importProjectsAndTasksFromSheet,
+    importCatalogFile,
     extractTasksFromCalendarEvents,
     syncGoogleCalendar,
     setCalendarConnectedState,

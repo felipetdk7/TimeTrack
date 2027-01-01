@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import {
   Clock,
   Calendar,
@@ -25,7 +25,27 @@ import {
   Shield,
   CalendarPlus,
   Upload,
+  ChevronLeft,
+  ChevronRight,
+  Lock,
 } from 'lucide-react';
+import { AgentsPanel } from './AgentsPanel';
+import { ThemeToggle } from './ThemeToggle';
+import { WeekList } from './components/WeekList';
+import { buildWeekDays, formatHoursEs, getPrimaryActionState } from './data/weekList';
+import { clearUndoneBatchBanner, isBatchBannerStorageKey, loadBatchBanner, saveBatchBanner } from './data/batchUndo';
+import { mondayOfWeek } from './data/timesheet';
+import { formatRange, shiftDate } from './data/periods';
+import { readInitialNavigation, resolveNavigation, type NavTab, type SettingsSection, type WeekViewMode } from './data/navigation';
+import { CalendarSyncStatus } from './CalendarSyncStatus';
+import { Timesheet, TaskProgress } from './Timesheet';
+import { TaskAssignmentPanel, WeeklyGoalSettings } from './TimesheetAdmin';
+import { HeaderTimerSwitch, useTaskHours } from './HeaderTimer';
+import { AdminUnlockPanel, PeriodBanner, PeriodHeaderHint, UnlockRequestDialog } from './PeriodPanels';
+import { formatExpiry } from './data/periods';
+import { AdminPrefixRulesPanel, MyCalendarRulesPanel } from './CalendarRulesPanels';
+import { describeCalendarSync } from './data/calendarSync';
+import { KanbanBoard, sortTasksByPosition } from './Kanban';
 import {
   useTimeTrackStore,
   Project,
@@ -33,25 +53,17 @@ import {
   TimeEntry,
   getBogotaDateString,
   getBogotaWeekDates,
+  CalendarEvent,
+  CalendarBatchEvent,
+  CalendarConfirmBatchResult,
 } from './data/store';
-import {
-  initAuth,
-  googleSignIn,
-  logout,
-  clearAccessToken,
-} from './services/googleAuth';
-import {
-  createGoogleCalendarEvent,
-  exportReportToGoogleSheets,
-  extractSpreadsheetId,
-  fetchSpreadsheetMetadata,
-  fetchSheetRows,
-  GoogleAuthExpiredError,
-} from './services/googleWorkspace';
+import { api } from './services/api';
+import { extractSpreadsheetId } from './services/googleWorkspace';
 
 interface ToastMessage {
   type: 'success' | 'error' | 'info';
   text: string;
+  action?: { label: string; onClick: () => void };
 }
 
 interface ConfirmDialogState {
@@ -141,6 +153,8 @@ export default function App() {
     tasks,
     entries,
     calendarEvents,
+    discardedCalIds,
+    calendarRegisteredCount,
     settings,
     activeUser,
     timer,
@@ -160,8 +174,16 @@ export default function App() {
     deleteTimeEntry,
     confirmCalendarSuggestion,
     discardCalendarSuggestion,
+    restoreCalendarSuggestion,
+    restoreAllCalendarSuggestions,
+    confirmCalendarBatch,
+    undoCalendarBatch,
+    decideLegacyMatch,
     addTask,
     updateTask,
+    changeTaskStatus,
+    reorderTasks,
+    taskOrder,
     deleteTask,
     addProject,
     updateProject,
@@ -171,19 +193,51 @@ export default function App() {
     syncGoogleCalendar,
     setCalendarConnectedState,
     saveSettings,
+    setSessionUser,
+    refreshFromServer,
+    importCatalogFile,
   } = store;
 
   // Auth State
   const [authReady, setAuthReady] = useState(false);
-  const [accessToken, setAccessToken] = useState<string | null>(null);
   const [isLoggingIn, setIsLoggingIn] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [catalogImporting, setCatalogImporting] = useState(false);
+  const [calendarPicks, setCalendarPicks] = useState<
+    Record<string, { projectId: string; taskId: string }>
+  >({});
 
   // UI State
-  const [activeTab, setActiveTab] = useState<
-    'week' | 'projects' | 'tasks' | 'entries' | 'calendar' | 'reports' | 'settings'
-  >('week');
+  const [activeTab, setActiveTabRaw] = useState<NavTab>('week');
+  const [weekView, setWeekView] = useState<WeekViewMode>('list');
+  const [selectedWeek, setSelectedWeek] = useState<string>(() => mondayOfWeek(getBogotaDateString(0)));
+  const [settingsSection, setSettingsSection] = useState<SettingsSection>('rules');
+  const [reportsSubTab, setReportsSubTab] = useState<'summary' | 'history'>('summary');
+  const [skippedCalOnboarding, setSkippedCalOnboarding] = useState<boolean>(() => {
+    try { return localStorage.getItem('tt_skip_cal_onb') === '1'; } catch { return false; }
+  });
+  const [firstConfirmBanner, setFirstConfirmBanner] = useState(false);
+  const setActiveTab = useCallback(
+    (target: string) => {
+      const resolved = resolveNavigation(target, activeUser?.role === 'Admin');
+      setActiveTabRaw(resolved.tab);
+      if (resolved.weekView) setWeekView(resolved.weekView);
+      if (resolved.settingsSection) setSettingsSection(resolved.settingsSection);
+    },
+    [activeUser?.role]
+  );
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
+  useEffect(() => {
+    if (!activeUser) return;
+    const initial = readInitialNavigation(window.location.search, window.location.hash, activeUser.role === 'Admin');
+    if (initial) {
+      setActiveTabRaw(initial.tab);
+      if (initial.weekView) setWeekView(initial.weekView);
+      if (initial.settingsSection) setSettingsSection(initial.settingsSection);
+    }
+  }, [activeUser?.id, activeUser?.role]);
+  const [unlockDialog, setUnlockDialog] = useState<{ date?: string } | null>(null);
+  const closeUnlockDialog = useCallback(() => setUnlockDialog(null), []);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [timerNote, setTimerNote] = useState('');
   const [toast, setToast] = useState<ToastMessage | null>(null);
@@ -221,7 +275,7 @@ export default function App() {
   // Task Form Fields
   const [taskName, setTaskName] = useState('');
   const [taskDesc, setTaskDesc] = useState('');
-  const [taskEst, setTaskEst] = useState(10);
+  const [taskEst, setTaskEst] = useState<number | null>(null);
   const [taskAssigned, setTaskAssigned] = useState('');
   const [taskProj, setTaskProj] = useState('');
   const [taskStatus, setTaskStatus] = useState<'To do' | 'In progress' | 'Done'>(
@@ -250,6 +304,44 @@ export default function App() {
 
   // Sync state
   const [isSyncing, setIsSyncing] = useState(false);
+  const [showDiscardedCalendar, setShowDiscardedCalendar] = useState(false);
+  const [calendarBatchBusy, setCalendarBatchBusy] = useState(false);
+  const [calendarBatchSummary, setCalendarBatchSummary] = useState('');
+  const [batchPreview, setBatchPreview] = useState<{
+    label: string;
+    scope: string;
+    payload: CalendarBatchEvent[];
+    result: CalendarConfirmBatchResult;
+  } | null>(null);
+  const [batchUndo, setBatchUndo] = useState<{ batchId: string; count: number } | null>(null);
+  const [undoBusy, setUndoBusy] = useState(false);
+  const undoInFlight = useRef(false);
+  const batchUserId = activeUser?.id;
+
+  useEffect(() => {
+    if (!batchUserId) {
+      setBatchUndo(null);
+      setCalendarBatchSummary('');
+      return;
+    }
+    const restore = () => {
+      const saved = loadBatchBanner(batchUserId);
+      setBatchUndo(saved ? { batchId: saved.batchId, count: saved.count } : null);
+      setCalendarBatchSummary(saved ? saved.summary : '');
+    };
+    restore();
+    const onStorage = (e: StorageEvent) => {
+      if (isBatchBannerStorageKey(batchUserId, e.key)) restore();
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, [batchUserId]);
+  const [includeLowConfidence, setIncludeLowConfidence] = useState<Record<string, boolean>>({});
+  const [calendarNotice, setCalendarNotice] = useState<{
+    type: 'error' | 'success' | 'info';
+    text: string;
+    needsGoogleAuth?: boolean;
+  } | null>(null);
 
   // Import Projects from Google Sheets Modal State
   const [showSheetsImportModal, setShowSheetsImportModal] = useState(false);
@@ -270,7 +362,7 @@ export default function App() {
       projectName: string;
       name: string;
       description: string;
-      estimatedHours: number;
+      estimatedHours: number | null;
       assigneeEmail?: string;
     }>
   >([]);
@@ -285,7 +377,7 @@ export default function App() {
       selected: boolean;
       taskName: string;
       projectId: string;
-      estimatedHours: number;
+      estimatedHours: number | null;
       date: string;
       startTime: string;
       endTime: string;
@@ -294,87 +386,72 @@ export default function App() {
   >([]);
 
   const showToast = useCallback(
-    (type: ToastMessage['type'], text: string) => {
-      setToast({ type, text });
+    (type: ToastMessage['type'], text: string, action?: ToastMessage['action']) => {
+      setToast({ type, text, action });
     },
     []
   );
 
   useEffect(() => {
     if (!toast) return;
-    const t = setTimeout(() => setToast(null), 5000);
+    const t = setTimeout(() => setToast(null), toast.action ? 8000 : 5000);
     return () => clearTimeout(t);
   }, [toast]);
 
-  // Initialize Firebase Google Auth listener
   useEffect(() => {
-    const unsubscribe = initAuth(async (fbUser, token) => {
-      if (fbUser) {
-        const res = upsertAuthenticatedUser(fbUser);
-        if (!res.allowed) {
-          setAuthError(
-            res.error || 'Tu cuenta no tiene acceso autorizado a este espacio.'
-          );
-          clearAuthenticatedUser();
-          await logout();
-        } else {
-          setAuthError(null);
-          setAccessToken(token);
+  const params = new URLSearchParams(window.location.search);
+  const authErr = params.get('auth_error');
+  if (authErr) {
+    setAuthError('No se pudo completar el inicio de sesión con Google.');
+    window.history.replaceState({}, '', window.location.pathname);
+  }
+  }, []);
+
+  useEffect(() => {
+    (async () => {
+      try {
+        const { user } = await api.me();
+        if (user) {
+          await setSessionUser(user);
         }
-      } else if (localStorage.getItem('tt_demo_mode') === 'true') {
-        setAccessToken(null);
-      } else {
-        setAccessToken(null);
+      } catch {
         clearAuthenticatedUser();
+      } finally {
+        setAuthReady(true);
       }
-      setAuthReady(true);
-    });
+    })();
+  }, [setSessionUser, clearAuthenticatedUser]);
 
-    return () => unsubscribe();
-  }, [upsertAuthenticatedUser, clearAuthenticatedUser]);
+  const handleGoogleSignIn = () => {
+    setIsLoggingIn(true);
+    window.location.href = '/api/auth/google';
+  };
 
-  // Sign in / Reconnect Google handler
-  const handleGoogleSignIn = async () => {
+  const handleDevLogin = async (email: string) => {
     setIsLoggingIn(true);
     setAuthError(null);
     try {
-      const result = await googleSignIn();
-      const res = upsertAuthenticatedUser(result.user);
-      if (!res.allowed) {
-        setAuthError(
-          res.error || 'Tu cuenta no pertenece al dominio autorizado.'
-        );
-        clearAuthenticatedUser();
-        await logout();
-        return;
+      const res = await api.devLogin(email);
+      if (res.user) {
+        await setSessionUser(res.user);
+        showToast('success', `Sesión local: ${res.user.name}`);
       }
-      setAccessToken(result.accessToken);
-      showToast(
-        'success',
-        `Bienvenido, ${res.user?.name}. Cuenta de Google conectada.`
-      );
     } catch (err: unknown) {
-      const msg =
-        err instanceof Error
-          ? err.message
-          : 'No se pudo completar el inicio de sesión con Google.';
+      const msg = err instanceof Error ? err.message : 'Dev login falló';
       setAuthError(msg);
-      showToast('error', msg);
     } finally {
       setIsLoggingIn(false);
     }
   };
 
   const handleLogout = async () => {
-    await logout();
-    setAccessToken(null);
+    await api.logout();
     clearAuthenticatedUser();
     setActiveTab('week');
   };
 
-  // Automatic daily Google Calendar sync when token is available
   useEffect(() => {
-    if (!activeUser || !accessToken || !isCalendarConnected) return;
+    if (!activeUser || !isCalendarConnected) return;
 
     const shouldAutoSync = () => {
       if (!lastCalendarSync) return true;
@@ -384,15 +461,9 @@ export default function App() {
 
     if (shouldAutoSync()) {
       setIsSyncing(true);
-      syncGoogleCalendar(accessToken).then((res) => {
-        setIsSyncing(false);
-        if (res.authExpired) {
-          clearAccessToken();
-          setAccessToken(null);
-        }
-      });
+      syncGoogleCalendar().then(() => setIsSyncing(false));
     }
-  }, [activeUser, accessToken, isCalendarConnected, lastCalendarSync, syncGoogleCalendar]);
+  }, [activeUser, isCalendarConnected, lastCalendarSync, syncGoogleCalendar]);
 
   // Update timer elapsed seconds ticker
   useEffect(() => {
@@ -420,18 +491,16 @@ export default function App() {
     setFormDate(todayStr);
   }, []);
 
-  // Keep formTask aligned with formProject (allow picking any task in the project)
+  // Keep formTask aligned with formProject. An empty task means General.
   useEffect(() => {
     if (!formProject) {
       setFormTask('');
       return;
     }
-    const matchedTasks = tasks.filter((t) => t.projectId === formProject);
-    if (matchedTasks.length > 0) {
-      if (!matchedTasks.some((t) => t.id === formTask)) {
-        setFormTask(matchedTasks[0].id);
-      }
-    } else {
+    if (
+      formTask &&
+      !tasks.some((t) => t.projectId === formProject && t.id === formTask)
+    ) {
       setFormTask('');
     }
   }, [formProject, tasks, formTask]);
@@ -552,12 +621,12 @@ export default function App() {
     ? projects.find((p) => p.id === runningTask.projectId)
     : null;
 
-  const handleStopTimerSubmit = (e: React.FormEvent) => {
+  const handleStopTimerSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const result = stopTimer(true, timerNote);
-    if (result && 'error' in result) {
+    const result = await stopTimer(true, timerNote);
+    if (result && 'error' in result && result.error) {
       showToast('error', result.error);
-    } else if (result) {
+    } else if (result && !('error' in result)) {
       showToast('success', 'Tiempo guardado en tu historial.');
     }
     setTimerNote('');
@@ -571,6 +640,8 @@ export default function App() {
     endTime?: string;
     note?: string;
     calendarEventId?: string;
+    projectId?: string;
+    taskId?: string;
   }) => {
     setEditingEntry(null);
     setFormDate(prefill?.date || getBogotaDateString(0));
@@ -582,11 +653,11 @@ export default function App() {
     setFormSuccess('');
 
     const activeProjects = projects.filter((p) => p.active);
-    if (activeProjects.length > 0) {
-      const initialProjId = activeProjects[0].id;
+    const initialProjId = prefill?.projectId || activeProjects[0]?.id || '';
+    if (initialProjId) {
       setFormProject(initialProjId);
       const matchedTasks = tasks.filter((t) => t.projectId === initialProjId);
-      setFormTask(matchedTasks.length > 0 ? matchedTasks[0].id : '');
+      setFormTask(prefill?.taskId || (matchedTasks.length > 0 ? matchedTasks[0].id : ''));
     } else {
       setFormProject('');
       setFormTask('');
@@ -608,12 +679,12 @@ export default function App() {
     setShowManualEntryModal(true);
   };
 
-  const handleManualEntrySubmit = (e: React.FormEvent) => {
+  const handleManualEntrySubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setFormError('');
     setFormSuccess('');
 
-    if (!formProject || !formTask || !formDate || !formStart || !formEnd) {
+    if (!formProject || !formDate || !formStart || !formEnd) {
       setFormError('Por favor completa todos los campos requeridos.');
       return;
     }
@@ -642,7 +713,7 @@ export default function App() {
     };
 
     if (editingEntry) {
-      const res = updateTimeEntry(editingEntry.id, entryData);
+      const res = await updateTimeEntry(editingEntry.id, entryData);
       if (res.success) {
         setFormSuccess('Registro actualizado.');
         showToast('success', 'Registro actualizado correctamente.');
@@ -651,7 +722,7 @@ export default function App() {
         setFormError(res.error || 'Ocurrió un error al actualizar el registro.');
       }
     } else {
-      const res = addTimeEntry(entryData);
+      const res = await addTimeEntry(entryData);
       if (res.success) {
         setFormSuccess('Registro guardado.');
         showToast('success', 'Tiempo registrado correctamente.');
@@ -662,7 +733,7 @@ export default function App() {
     }
   };
 
-  const handleProjectSubmit = (e: React.FormEvent) => {
+  const handleProjectSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!projName.trim() || !projClient.trim()) {
       showToast('error', 'Completa el nombre del proyecto y del cliente.');
@@ -670,14 +741,14 @@ export default function App() {
     }
 
     if (editingProject) {
-      updateProject(editingProject.id, {
+      await updateProject(editingProject.id, {
         name: projName.trim(),
         client: projClient.trim(),
         color: projColor,
       });
       showToast('success', 'Proyecto actualizado.');
     } else {
-      addProject({
+      await addProject({
         name: projName.trim(),
         client: projClient.trim(),
         color: projColor,
@@ -692,7 +763,7 @@ export default function App() {
     setShowProjectModal(false);
   };
 
-  const handleTaskSubmit = (e: React.FormEvent) => {
+  const handleTaskSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!taskName.trim() || !taskProj || !taskAssigned) {
       showToast('error', 'Completa nombre, proyecto y colaborador asignado.');
@@ -710,10 +781,20 @@ export default function App() {
     };
 
     if (editingTask) {
-      updateTask(editingTask.id, taskData);
+      try {
+        await updateTask(editingTask.id, taskData);
+      } catch (err) {
+        showToast(
+          'error',
+          err instanceof Error && err.message
+            ? err.message
+            : 'No se pudo actualizar la tarea.'
+        );
+        return;
+      }
       showToast('success', 'Tarea actualizada.');
     } else {
-      addTask(taskData);
+      await addTask(taskData);
       showToast('success', 'Tarea asignada.');
 
       // If Admin requested creating a Google Calendar event, prompt explicit user confirmation before mutating Google Calendar
@@ -735,23 +816,8 @@ export default function App() {
           confirmLabel: 'Crear evento en Calendar',
           variant: 'primary',
           onConfirm: async () => {
-            let token = accessToken;
-            if (!token) {
-              try {
-                const signInRes = await googleSignIn();
-                token = signInRes.accessToken;
-                setAccessToken(token);
-              } catch {
-                showToast(
-                  'error',
-                  'Debes autorizar Google para crear eventos en el calendario.'
-                );
-                return;
-              }
-            }
-
             try {
-              await createGoogleCalendarEvent(token, {
+              await api.createCalendarEvent({
                 summary,
                 description: capturedDesc,
                 date: capturedDate,
@@ -760,12 +826,8 @@ export default function App() {
                 attendeeEmail: capturedEmail,
               });
               showToast('success', 'Evento creado en Google Calendar.');
-              await syncGoogleCalendar(token);
+              await syncGoogleCalendar();
             } catch (err: unknown) {
-              if (err instanceof GoogleAuthExpiredError) {
-                clearAccessToken();
-                setAccessToken(null);
-              }
               showToast(
                 'error',
                 err instanceof Error
@@ -780,7 +842,7 @@ export default function App() {
 
     setTaskName('');
     setTaskDesc('');
-    setTaskEst(10);
+    setTaskEst(null);
     setTaskAssigned('');
     setTaskProj('');
     setTaskStatus('To do');
@@ -791,50 +853,46 @@ export default function App() {
   };
 
   // Real Google Calendar Sync Handler
-  const handleSyncNow = async () => {
-    let token = accessToken;
-    if (!token) {
-      try {
-        setIsLoggingIn(true);
-        const res = await googleSignIn();
-        token = res.accessToken;
-        setAccessToken(token);
-      } catch (err: unknown) {
-        showToast(
-          'error',
-          err instanceof Error
-            ? err.message
-            : 'No se pudo conectar con Google Calendar.'
-        );
-        return;
-      } finally {
-        setIsLoggingIn(false);
-      }
+  const handleSyncNow = async (): Promise<boolean> => {
+    setIsSyncing(true);
+    setCalendarNotice({ type: 'info', text: 'Sincronizando con Google Calendar...' });
+    let syncRes: Awaited<ReturnType<typeof syncGoogleCalendar>>;
+    try {
+      syncRes = await syncGoogleCalendar();
+    } catch (e) {
+      syncRes = {
+        success: false,
+        error: e instanceof Error ? e.message : 'Error al sincronizar calendario.',
+      };
+    } finally {
+      setIsSyncing(false);
     }
 
-    setIsSyncing(true);
-    const syncRes = await syncGoogleCalendar(token);
-    setIsSyncing(false);
-
     if (syncRes.authExpired) {
-      clearAccessToken();
-      setAccessToken(null);
-      showToast('error', syncRes.error || 'La sesión de Google expiró.');
-      return;
+      const text =
+        syncRes.error ||
+        'Google Calendar no está autorizado. Conecta Google Calendar para continuar.';
+      setCalendarNotice({ type: 'error', text, needsGoogleAuth: true });
+      showToast('error', text);
+      return false;
     }
 
     if (!syncRes.success) {
-      showToast('error', syncRes.error || 'Error al sincronizar calendario.');
-      return;
+      const text = syncRes.error || 'Error al sincronizar calendario.';
+      setCalendarNotice({ type: 'error', text });
+      showToast('error', text);
+      return false;
     }
 
-    const extractedCount = syncRes.extractedTasks ?? 0;
-    showToast(
-      'success',
-      extractedCount > 0
-        ? `Calendario sincronizado (${syncRes.count ?? 0} eventos y ${extractedCount} tarea(s) extraída(s)).`
-        : `Calendario sincronizado (${syncRes.count ?? 0} eventos encontrados).`
-    );
+    const text = `Calendario sincronizado (${syncRes.count ?? 0} eventos encontrados).`;
+    setCalendarNotice({ type: 'success', text });
+    showToast('success', text);
+    return true;
+  };
+
+  const connectGoogleCalendar = () => {
+    setIsLoggingIn(true);
+    window.location.href = '/api/auth/google';
   };
 
   // Parse Projects (and optional Tasks) from Google Sheets rows
@@ -928,7 +986,7 @@ export default function App() {
       projectName: string;
       name: string;
       description: string;
-      estimatedHours: number;
+      estimatedHours: number | null;
       assigneeEmail?: string;
     }> = [];
 
@@ -965,13 +1023,13 @@ export default function App() {
           const rawHours =
             idxHours >= 0
               ? parseFloat(String(row[idxHours] || '').replace(',', '.'))
-              : 8;
+              : NaN;
           parsedTasks.push({
             projectName: projName,
             name: taskTitle,
             description:
               idxDesc >= 0 ? String(row[idxDesc] || '').trim() : '',
-            estimatedHours: !isNaN(rawHours) && rawHours > 0 ? rawHours : 8,
+            estimatedHours: Number.isFinite(rawHours) && rawHours >= 0 ? rawHours : null,
             assigneeEmail:
               idxEmail >= 0 ? String(row[idxEmail] || '').trim() : undefined,
           });
@@ -994,47 +1052,23 @@ export default function App() {
       return;
     }
 
-    let token = accessToken;
-    if (!token) {
-      try {
-        setIsLoggingIn(true);
-        const signInRes = await googleSignIn();
-        token = signInRes.accessToken;
-        setAccessToken(token);
-      } catch {
-        setSheetsError(
-          'Debes conectar tu cuenta de Google para leer la hoja de cálculo.'
-        );
-        return;
-      } finally {
-        setIsLoggingIn(false);
-      }
-    }
-
     setSheetsLoading(true);
     setSheetsError(null);
 
     try {
-      let meta = sheetsMetadata;
-      if (!meta || meta.spreadsheetId !== spreadsheetId || !overrideTab) {
-        const fetchedMeta = await fetchSpreadsheetMetadata(token, spreadsheetId);
-        meta = {
-          spreadsheetId,
-          title: fetchedMeta.title,
-          sheetTitles: fetchedMeta.sheetTitles,
-        };
-        setSheetsMetadata(meta);
-      }
-
-      const tabToRead = overrideTab || meta.sheetTitles[0];
-      if (!tabToRead) {
-        setSheetsError('La hoja de cálculo no contiene pestañas legibles.');
-        return;
-      }
+      const preview = await api.sheetsPreview(spreadsheetId, overrideTab);
+      const meta = {
+        spreadsheetId,
+        title: preview.title,
+        sheetTitles: preview.sheetTitles,
+      };
+      setSheetsMetadata(meta);
+      const tabToRead = preview.sheetTitle;
       setSelectedSheetTab(tabToRead);
 
-      const rows = await fetchSheetRows(token, spreadsheetId, tabToRead);
-      const { parsedProjects, parsedTasks } = parseProjectsFromSheetRows(rows);
+      const { parsedProjects, parsedTasks } = parseProjectsFromSheetRows(
+        preview.rows
+      );
       setSheetsPreviewProjects(parsedProjects);
       setSheetsPreviewTasks(parsedTasks);
 
@@ -1046,10 +1080,6 @@ export default function App() {
         );
       }
     } catch (err: unknown) {
-      if (err instanceof GoogleAuthExpiredError) {
-        clearAccessToken();
-        setAccessToken(null);
-      }
       setSheetsError(
         err instanceof Error
           ? err.message
@@ -1060,55 +1090,198 @@ export default function App() {
     }
   };
 
+  // Send the user to the Calendar screen to review events: confirm matched
+  // ones and assign unmatched ones to their real project. Never creates tasks
+  // under a default project.
+  const canDeleteTask = (task: Task) => {
+    if (!activeUser) return false;
+    if (activeUser.role === 'Admin') return true;
+    return Boolean(
+      task.assignedTo &&
+        (task.assignedTo === activeUser.id || task.assignedTo === activeUser.email)
+    );
+  };
+
+  const requestDeleteTask = (task: Task) => {
+    if (!canDeleteTask(task)) {
+      showToast('error', 'Solo puedes eliminar tareas asignadas a ti.');
+      return;
+    }
+    setConfirmDialog({
+      title: 'Eliminar tarea',
+      description: '¿Seguro que deseas eliminar la tarea "' + task.name + '"? Si ya tiene tiempo registrado, se ocultará y el historial se conserva.',
+      confirmLabel: 'Eliminar tarea',
+      variant: 'danger',
+      onConfirm: () => {
+        void deleteTask(task.id).then((res) => {
+          if (!res.success) showToast('error', res.error || 'No se pudo eliminar la tarea.');
+          else showToast('success', 'Tarea eliminada.');
+        });
+      },
+    });
+  };
+
+  const reviewCalendarEvents = async () => {
+    setActiveTab('calendar');
+    if (calendarEvents.length === 0) {
+      await handleSyncNow();
+    }
+  };
+
+  const batchPayload = (scope: CalendarEvent[], allow: Record<string, boolean> = includeLowConfidence): CalendarBatchEvent[] =>
+    scope.map((evt) => {
+      const pick = calendarPicks[evt.id];
+      const projectId = pick?.projectId ?? evt.matchedProjectId ?? '';
+      const taskId =
+        pick?.taskId ?? (projectId === evt.matchedProjectId ? evt.matchedTaskId || '' : '');
+      return { eventId: evt.id, projectId, taskId, ...(allow[evt.id] ? { allowLowConfidence: true } : {}) };
+    });
+
+  const runCalendarBatch = async (scope: CalendarEvent[], label: string, scopeText = '') => {
+    // Preview first with the server dry run; nothing is written until the user confirms.
+    if (!scope.some((evt) => evt.status === 'pending' || evt.status === 'unmatched' || evt.status === 'possible')) {
+      setCalendarBatchSummary(label + ': no hay eventos pendientes.');
+      return;
+    }
+    setIncludeLowConfidence({});
+    const payload = batchPayload(scope, {});
+    setCalendarBatchBusy(true);
+    try {
+      const hadZeroEntriesBeforeConfirm = activeUser ? entries.filter((e) => e.userId === activeUser.id).length === 0 : false;
+      const res = await confirmCalendarBatch(payload, { dryRun: true, label });
+      if (!res.success || !res.result) {
+        showToast('error', res.error || 'No se pudo preparar la vista previa.');
+        return;
+      }
+      setBatchPreview({ label, scope: scopeText, payload, result: res.result });
+    } finally {
+      setCalendarBatchBusy(false);
+    }
+  };
+
+  const refreshBatchPreview = async (allow: Record<string, boolean>) => {
+    if (!batchPreview) return;
+    const ids = new Set(batchPreview.payload.map((e) => e.eventId));
+    const scope = calendarEvents.filter((e) => ids.has(e.id));
+    const payload = batchPayload(scope, allow);
+    setCalendarBatchBusy(true);
+    try {
+      const res = await confirmCalendarBatch(payload, { dryRun: true, label: batchPreview.label });
+      if (!res.success || !res.result) {
+        showToast('error', res.error || 'No se pudo actualizar la vista previa.');
+        return;
+      }
+      setBatchPreview({ ...batchPreview, payload, result: res.result });
+    } finally {
+      setCalendarBatchBusy(false);
+    }
+  };
+
+  const commitCalendarBatch = async () => {
+    if (!batchPreview) return;
+    setCalendarBatchBusy(true);
+    try {
+      const res = await confirmCalendarBatch(batchPreview.payload, { label: batchPreview.label });
+      if (!res.success || !res.result) {
+        showToast('error', res.error || 'No se pudieron confirmar los eventos.');
+        return;
+      }
+      const summary = batchPreview.label + ': ' + res.result.summary;
+      showToast('success', res.result.summary);
+      const count = res.result.results.filter((r) => r.result === 'registered').length;
+      const undo = res.result.batchId && count > 0 ? { batchId: res.result.batchId, count } : null;
+      const visible = activeUser ? saveBatchBanner(activeUser.id, undo ? { ...undo, summary } : null) : true;
+      setCalendarBatchSummary(visible ? summary : '');
+      setBatchUndo(visible ? undo : null);
+      setBatchPreview(null);
+    } finally {
+      setCalendarBatchBusy(false);
+    }
+  };
+
+  const undoLastCalendarBatch = async () => {
+    if (!batchUndo || !activeUser || undoInFlight.current) return;
+    const batchId = batchUndo.batchId;
+    const userId = activeUser.id;
+    undoInFlight.current = true;
+    setUndoBusy(true);
+    try {
+      const res = await undoCalendarBatch(batchId);
+      if (!res.success && !res.alreadyUndone) {
+        showToast('error', res.error || 'No se pudo deshacer el lote.');
+        return;
+      }
+      clearUndoneBatchBanner(userId, batchId);
+      setBatchUndo(null);
+      setCalendarBatchSummary('');
+      if (res.alreadyUndone) {
+        showToast('info', 'Ese lote ya se deshizo');
+      } else {
+        const locked = res.locked ? ' ' + res.locked + ' en período cerrado se conservaron.' : '';
+        showToast('success', 'Se deshizo el lote: se ' + ((res.removed || 0) === 1 ? 'eliminó 1 registro.' : 'eliminaron ' + (res.removed || 0) + ' registros.') + locked);
+      }
+    } finally {
+      undoInFlight.current = false;
+      setUndoBusy(false);
+    }
+  };
+
+  const createTaskFromCalendarEvent = async (evt: CalendarEvent) => {
+    const projectId = calendarPicks[evt.id]?.projectId || evt.matchedProjectId || '';
+    if (!projectId) {
+      showToast('error', 'Selecciona un proyecto del catálogo antes de crear la tarea.');
+      return;
+    }
+    const bracketMatch = evt.title.match(/^\[([^\]]+)\]\s*(.+)$/);
+    const taskName = (bracketMatch ? bracketMatch[2] : evt.title).trim();
+    const res = await extractTasksFromCalendarEvents([
+      { eventId: evt.id, projectId, taskName, estimatedHours: null, dueDate: evt.date, calendarTitle: evt.title },
+    ]);
+    if (res.created > 0) {
+      showToast('success', 'Tarea creada y asignada a ti.');
+    } else {
+      showToast('info', 'La tarea ya existía en ese proyecto; quedó asignada a ti si no tenía responsable.');
+    }
+  };
+
   const openCalendarExtractModal = async (focusEventId?: string) => {
     let eventsSource = calendarEvents;
 
-    if (eventsSource.length === 0 || (!accessToken && !focusEventId)) {
-      let token = accessToken;
-      if (!token) {
-        try {
-          setIsLoggingIn(true);
-          const signInRes = await googleSignIn();
-          token = signInRes.accessToken;
-          setAccessToken(token);
-        } catch (err: unknown) {
-          showToast(
-            'error',
-            err instanceof Error
-              ? err.message
-              : 'Conecta tu cuenta de Google para traer eventos del calendario.'
-          );
-          return;
-        } finally {
-          setIsLoggingIn(false);
-        }
-      }
-
-      if (token && eventsSource.length === 0) {
-        setIsSyncing(true);
-        const syncRes = await syncGoogleCalendar(token);
+    if (eventsSource.length === 0) {
+      setIsSyncing(true);
+      setCalendarNotice({ type: 'info', text: 'Buscando eventos en tu Google Calendar...' });
+      let syncRes: Awaited<ReturnType<typeof syncGoogleCalendar>>;
+      try {
+        syncRes = await syncGoogleCalendar();
+      } catch (e) {
+        syncRes = {
+          success: false,
+          error: e instanceof Error ? e.message : 'No se pudo sincronizar calendario.',
+        };
+      } finally {
         setIsSyncing(false);
-        if (syncRes.authExpired) {
-          clearAccessToken();
-          setAccessToken(null);
-          showToast('error', syncRes.error || 'La sesión de Google expiró.');
-          return;
-        }
-        try {
-          const stored = localStorage.getItem('tt_calendar_events');
-          if (stored) eventsSource = JSON.parse(stored);
-        } catch {
-          // keep current
-        }
       }
+      if (!syncRes.success) {
+        const text = syncRes.error || 'No se pudo sincronizar calendario.';
+        setCalendarNotice({
+          type: 'error',
+          text,
+          needsGoogleAuth: Boolean(syncRes.authExpired),
+        });
+        showToast('error', text);
+        setActiveTab('calendar');
+        return;
+      }
+      if ('events' in syncRes && syncRes.events?.length) {
+        eventsSource = syncRes.events;
+      }
+      setCalendarNotice({
+        type: 'success',
+        text: `Calendario sincronizado (${eventsSource.length} eventos encontrados).`,
+      });
     }
 
-    const toMins = (t: string) => {
-      const [h, m] = t.split(':').map(Number);
-      return h * 60 + m;
-    };
-    const defaultProjId =
-      projects.find((p) => p.active)?.id || projects[0]?.id || '';
+    setActiveTab('calendar');
 
     const drafts = eventsSource
       .filter((e) => e.status !== 'discarded')
@@ -1117,11 +1290,6 @@ export default function App() {
         const cleanTaskName = bracketMatch
           ? bracketMatch[2].trim()
           : evt.title.trim();
-        const mins = Math.max(
-          15,
-          toMins(evt.endTime) - toMins(evt.startTime)
-        );
-        const estHrs = Math.max(0.5, Number((mins / 60).toFixed(1)));
         const alreadyMatched = Boolean(evt.matchedTaskId);
 
         return {
@@ -1130,8 +1298,8 @@ export default function App() {
             ? evt.id === focusEventId
             : !alreadyMatched,
           taskName: cleanTaskName,
-          projectId: evt.matchedProjectId || defaultProjId,
-          estimatedHours: estHrs,
+          projectId: evt.matchedProjectId || '',
+          estimatedHours: null,
           date: evt.date,
           startTime: evt.startTime,
           endTime: evt.endTime,
@@ -1175,41 +1343,39 @@ export default function App() {
     });
   };
 
-  const exportToCSV = () => {
-    const filtered = getFilteredEntries();
-    if (filtered.length === 0) {
-      showToast('info', 'No hay registros en el rango seleccionado para exportar.');
+  const exportToCSV = async () => {
+    const week = getBogotaWeekDates();
+    const start =
+      reportRange === 'week'
+        ? week[0]
+        : reportRange === 'month'
+        ? getBogotaDateString(0).slice(0, 8) + '01'
+        : reportStart || week[0];
+    const end =
+      reportRange === 'week'
+        ? week[6]
+        : reportRange === 'month'
+        ? getBogotaDateString(0)
+        : reportEnd || week[6];
+    const url = api.exportCsvUrl({
+      start,
+      end,
+      userId: reportUserFilter !== 'all' ? reportUserFilter : undefined,
+    });
+    const res = await fetch(url, { credentials: 'include' });
+    if (!res.ok) {
+      showToast('error', 'No se pudo exportar CSV.');
       return;
     }
-
-    let csvContent = '\uFEFF';
-    csvContent +=
-      'Fecha,Colaborador,Proyecto,Tarea,Nota,Hora Inicio,Hora Fin,Duración (Horas)\n';
-
-    filtered.forEach((entry) => {
-      const userName = users.find((u) => u.id === entry.userId)?.name || '';
-      const projName = projects.find((p) => p.id === entry.projectId)?.name || '';
-      const taskName = tasks.find((t) => t.id === entry.taskId)?.name || '';
-      const durationHours = (entry.durationMinutes / 60).toFixed(2);
-      const row = `"${entry.date}","${userName}","${projName}","${taskName}","${entry.note.replace(
-        /"/g,
-        '""'
-      )}","${entry.startTime}","${entry.endTime}",${durationHours}`;
-      csvContent += row + '\n';
-    });
-
-    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
+    const blob = await res.blob();
+    const objectUrl = URL.createObjectURL(blob);
     const link = document.createElement('a');
-    link.setAttribute('href', url);
-    link.setAttribute(
-      'download',
-      `reporte_horas_timetrack_${getBogotaDateString(0)}.csv`
-    );
+    link.href = objectUrl;
+    link.download = `reporte_horas_timetrack_${getBogotaDateString(0)}.csv`;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
-    URL.revokeObjectURL(url);
+    URL.revokeObjectURL(objectUrl);
     showToast('success', 'Archivo CSV descargado.');
   };
 
@@ -1226,55 +1392,18 @@ export default function App() {
       confirmLabel: 'Crear hoja en Google Sheets',
       variant: 'primary',
       onConfirm: async () => {
-        let token = accessToken;
-        if (!token) {
-          try {
-            const signInRes = await googleSignIn();
-            token = signInRes.accessToken;
-            setAccessToken(token);
-          } catch {
-            showToast(
-              'error',
-              'Debes autorizar el acceso a Google para crear hojas de cálculo.'
-            );
-            return;
-          }
-        }
-
         setIsExportingSheets(true);
         try {
-          const rows: (string | number)[][] = [
-            [
-              'Fecha',
-              'Colaborador',
-              'Proyecto',
-              'Tarea',
-              'Nota',
-              'Hora Inicio',
-              'Hora Fin',
-              'Duración (Horas)',
-            ],
-            ...filtered.map((entry) => [
-              entry.date,
-              users.find((u) => u.id === entry.userId)?.name || '',
-              projects.find((p) => p.id === entry.projectId)?.name || '',
-              tasks.find((t) => t.id === entry.taskId)?.name || '',
-              entry.note,
-              entry.startTime,
-              entry.endTime,
-              Number((entry.durationMinutes / 60).toFixed(2)),
-            ]),
-          ];
-
           const title = `TimeTrack Reporte ${getBogotaDateString(0)}`;
-          const result = await exportReportToGoogleSheets(token, title, rows);
-          setSheetsExportUrl(result.spreadsheetUrl);
+          const result = await api.exportSheets({
+            title,
+            start: reportStart || getBogotaWeekDates()[0],
+            end: reportEnd || getBogotaWeekDates()[6],
+            userId: reportUserFilter,
+          });
+          setSheetsExportUrl(result.url);
           showToast('success', 'Reporte exportado exitosamente a Google Sheets.');
         } catch (err: unknown) {
-          if (err instanceof GoogleAuthExpiredError) {
-            clearAccessToken();
-            setAccessToken(null);
-          }
           showToast(
             'error',
             err instanceof Error
@@ -1316,9 +1445,86 @@ export default function App() {
   };
 
   const { days: myWeekDays, total: myWeekTotal, weekDates } = getMyWeekReport();
+  const weeklyGoal = settings.weeklyGoalHours ?? 43;
   const pendingSuggestionsCount = calendarEvents.filter(
     (e) => e.status === 'pending' && e.matchedProjectId && e.matchedTaskId
   ).length;
+
+  // Regular users only see tasks that belong to them: assigned to them,
+  // currently being timed by them, or with at least one of their time entries.
+  // projects / tasks stay as the full active catalog for pickers,
+  // Calendar matching, history and admin management views.
+  const isAdminUser = activeUser?.role === 'Admin';
+  const myTaskIds = new Set<string>();
+  if (activeUser) {
+    for (const e of entries) {
+      if (e.userId === activeUser.id) myTaskIds.add(e.taskId);
+    }
+    if (timer.taskId) myTaskIds.add(timer.taskId);
+  }
+  const belongsToMe = (t: Task): boolean => {
+    if (!activeUser) return false;
+    if (
+      t.assignedTo &&
+      (t.assignedTo === activeUser.id || t.assignedTo === activeUser.email)
+    ) {
+      return true;
+    }
+    return myTaskIds.has(t.id);
+  };
+  const visibleTasks = isAdminUser ? tasks : tasks.filter(belongsToMe);
+  const canChangeTaskStatus = (task: Task): boolean => {
+    if (!activeUser) return false;
+    if (isAdminUser) return true;
+    if (task.assignedTo && task.assignedTo !== activeUser.id) return false;
+    if (task.assignedTo === activeUser.id) return true;
+    return Boolean(task.canChangeStatus || myTaskIds.has(task.id));
+  };
+  const moveTask = (task: Task, status: Task['status']) => {
+    void changeTaskStatus(task.id, status).then((result) => {
+      if (!result.success) {
+        showToast(
+          'error',
+          'No se pudo cambiar el estado: ' +
+            (result.error || 'Inténtalo de nuevo.')
+        );
+      }
+    });
+  };
+  const sortedVisibleTasks = sortTasksByPosition(visibleTasks, taskOrder);
+  const reorderKanbanTasks = (
+    task: Task,
+    status: Task['status'],
+    orderedTaskIds: string[]
+  ) => {
+    void reorderTasks(task, status, orderedTaskIds).then((result) => {
+      if (!result.success && result.error) {
+        showToast('error', result.error);
+      }
+    });
+  };
+  const myProjectIds = new Set<string>(visibleTasks.map((t) => t.projectId));
+  if (activeUser) {
+    for (const e of entries) {
+      if (e.userId === activeUser.id) myProjectIds.add(e.projectId);
+    }
+  }
+  const visibleProjects = isAdminUser
+    ? projects
+    : projects.filter((p) => myProjectIds.has(p.id));
+
+  const teamTaskHours = useTaskHours(Boolean(activeUser) && activeTab === 'tasks', entries);
+
+  const handleStartTimer = async (taskId: string) => {
+    const result = await startTimer(taskId);
+    if (!result.success && result.error) showToast('error', result.error);
+  };
+
+  useEffect(() => {
+    if (!showManualEntryModal) {
+      window.dispatchEvent(new Event('timetrack:entries-changed'));
+    }
+  }, [showManualEntryModal]);
 
   // Loading auth state
   if (!authReady) {
@@ -1340,6 +1546,9 @@ export default function App() {
   if (!activeUser) {
     return (
       <div className="min-h-screen bg-slate-50 flex flex-col items-center justify-center p-6">
+        <div className="w-full max-w-md flex justify-end mb-3">
+          <ThemeToggle />
+        </div>
         <div className="w-full max-w-md bg-white border border-slate-200 rounded-2xl p-8 shadow-sm space-y-6">
           <div className="flex items-center gap-3">
             <span className="bg-emerald-600 p-2.5 rounded-xl text-white">
@@ -1403,17 +1612,29 @@ export default function App() {
             </button>
           </div>
 
-          <button
-            type="button"
-            onClick={() => {
-              enterDemoMode();
-              setAuthError(null);
-              showToast('info', 'Modo demo activo: datos de ejemplo, sin Google.');
-            }}
-            className="w-full border border-slate-200 rounded-lg py-2.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 transition-colors cursor-pointer"
-          >
-            Entrar en modo demo (sin Google)
-          </button>
+          {import.meta.env.DEV && (
+            <div className="space-y-2 pt-2 border-t border-slate-100">
+              <p className="text-[11px] text-slate-500 text-center">
+                Desarrollo local (sin OAuth de Google)
+              </p>
+              <button
+                type="button"
+                onClick={() => handleDevLogin('digital@theideasfactory.com.co')}
+                disabled={isLoggingIn}
+                className="w-full border border-emerald-200 bg-emerald-50 rounded-lg py-2.5 text-xs font-semibold text-emerald-800 hover:bg-emerald-100 transition-colors cursor-pointer"
+              >
+                Dev login — Admin (digital@…)
+              </button>
+              <button
+                type="button"
+                onClick={() => handleDevLogin('felipe@theideasfactory.com.co')}
+                disabled={isLoggingIn}
+                className="w-full border border-slate-200 rounded-lg py-2.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 transition-colors cursor-pointer"
+              >
+                Dev login — Usuario (felipe@…)
+              </button>
+            </div>
+          )}
 
           <p className="text-[11px] text-slate-400 text-center">
             Zona horaria configurada: América/Bogotá (GMT-5)
@@ -1427,7 +1648,7 @@ export default function App() {
     <div className="min-h-screen bg-slate-50 flex flex-col font-sans">
       {/* GLOBAL TOAST BANNER */}
       {toast && (
-        <div className="fixed bottom-16 md:bottom-5 right-4 z-50 max-w-sm">
+        <div role={toast.type === 'error' ? 'alert' : 'status'} data-testid="app-toast" className="tt-toast fixed bottom-16 md:bottom-5 right-4 z-50 max-w-sm">
           <div
             className={`px-4 py-3 rounded-xl shadow-lg border text-xs font-medium flex items-center justify-between gap-3 ${
               toast.type === 'error'
@@ -1438,7 +1659,23 @@ export default function App() {
             }`}
           >
             <span>{toast.text}</span>
+            {toast.action && (
+              <button
+                type="button"
+                data-testid="toast-action"
+                onClick={() => {
+                  const fn = toast.action?.onClick;
+                  setToast(null);
+                  fn?.();
+                }}
+                className="underline font-semibold shrink-0 cursor-pointer"
+              >
+                {toast.action.label}
+              </button>
+            )}
             <button
+              type="button"
+              aria-label="Cerrar notificación"
               onClick={() => setToast(null)}
               className="opacity-70 hover:opacity-100 cursor-pointer"
             >
@@ -1449,19 +1686,21 @@ export default function App() {
       )}
 
       {/* HEADER */}
-      <header className="sticky top-0 z-40 bg-slate-900 text-white px-4 py-3 shadow-md flex flex-wrap md:flex-nowrap items-center justify-between border-b border-slate-800 gap-2">
-        <div className="flex items-center space-x-3 shrink-0">
+      <header className="sticky top-0 z-40 bg-slate-900 text-white px-4 py-3 shadow-md flex flex-wrap items-center justify-between border-b border-slate-800 gap-2">
+        <div className="w-full sm:w-auto flex items-center justify-between sm:justify-start gap-3 shrink-0">
           <span className="text-xl font-extrabold tracking-tight text-white flex items-center gap-1.5">
             <span className="bg-emerald-600 p-1.5 rounded-lg text-white">
               <Clock className="w-5 h-5" />
             </span>
             TimeTrack
           </span>
-          <span className="hidden sm:inline text-xs text-slate-400 border-l border-slate-700 pl-3">
+          <span className="hidden 2xl:inline text-xs text-slate-400 border-l border-slate-700 pl-3">
             América/Bogotá GMT-5
           </span>
+          <ThemeToggle />
         </div>
 
+        <div className="flex flex-wrap items-center justify-center gap-2">
         {/* Active Timer Indicator */}
         <div className="flex items-center space-x-2 my-1 md:my-0 flex-1 md:flex-none justify-center px-2 max-w-lg w-full md:w-auto">
           {timer.taskId ? (
@@ -1492,9 +1731,36 @@ export default function App() {
           ) : (
             <div className="text-xs text-slate-400 flex items-center gap-1.5">
               <Clock className="w-4 h-4 text-slate-500" />
-              <span>Sin temporizador activo</span>
+              <span>Sin temporizador</span>
             </div>
           )}
+        </div>
+
+          <HeaderTimerSwitch
+            timer={timer}
+            tasks={tasks}
+            projects={projects}
+            onStart={(taskId) => void handleStartTimer(taskId)}
+          />
+
+          <CalendarSyncStatus
+            variant="header"
+            lastSync={lastCalendarSync}
+            isSyncing={isSyncing}
+            onSync={() => void handleSyncNow()}
+          />
+          <PeriodHeaderHint
+            periods={store.periods}
+            lockDays={settings.lockDays}
+            isAdmin={activeUser.role === 'Admin'}
+            onOpen={() =>
+              setActiveTab(
+                activeUser.role === 'Admin' && (store.periods.data?.pendingCount || 0) > 0
+                  ? 'settings'
+                  : 'week'
+              )
+            }
+          />
         </div>
 
         {/* Authenticated User Info & Actions */}
@@ -1528,13 +1794,15 @@ export default function App() {
       {/* BODY WRAPPER */}
       <div className="flex-1 flex flex-col md:flex-row">
         {/* DESKTOP SIDEBAR NAVIGATION */}
-        <aside className="hidden md:flex flex-col w-64 bg-white border-r border-slate-200 p-5 shrink-0">
+        <aside className="hidden md:flex flex-col w-60 bg-white border-r border-slate-200 p-4 shrink-0" aria-label="Navegación principal">
           <div className="space-y-1">
             <button
+              type="button"
+              data-testid="nav-week"
               onClick={() => setActiveTab('week')}
               className={`w-full flex items-center space-x-3 px-3 py-2 rounded-lg text-sm font-medium transition-colors cursor-pointer ${
                 activeTab === 'week'
-                  ? 'bg-emerald-50 text-emerald-900'
+                  ? 'bg-emerald-50 text-emerald-900 font-semibold'
                   : 'text-slate-600 hover:bg-slate-50'
               }`}
             >
@@ -1543,32 +1811,21 @@ export default function App() {
                   activeTab === 'week' ? 'text-emerald-600' : 'text-slate-400'
                 }`}
               />
-              <span>Mi Semana</span>
+              <span>Mi semana</span>
+              {pendingSuggestionsCount > 0 && (
+                <span className="ml-auto font-mono tabular-nums text-xs font-bold text-amber-700" data-testid="nav-week-count">
+                  {pendingSuggestionsCount}
+                </span>
+              )}
             </button>
 
             <button
-              onClick={() => setActiveTab('projects')}
-              className={`w-full flex items-center space-x-3 px-3 py-2 rounded-lg text-sm font-medium transition-colors cursor-pointer ${
-                activeTab === 'projects'
-                  ? 'bg-emerald-50 text-emerald-900'
-                  : 'text-slate-600 hover:bg-slate-50'
-              }`}
-            >
-              <Briefcase
-                className={`w-4.5 h-4.5 ${
-                  activeTab === 'projects'
-                    ? 'text-emerald-600'
-                    : 'text-slate-400'
-                }`}
-              />
-              <span>Proyectos</span>
-            </button>
-
-            <button
+              type="button"
+              data-testid="nav-tasks"
               onClick={() => setActiveTab('tasks')}
               className={`w-full flex items-center space-x-3 px-3 py-2 rounded-lg text-sm font-medium transition-colors cursor-pointer ${
                 activeTab === 'tasks'
-                  ? 'bg-emerald-50 text-emerald-900'
+                  ? 'bg-emerald-50 text-emerald-900 font-semibold'
                   : 'text-slate-600 hover:bg-slate-50'
               }`}
             >
@@ -1580,91 +1837,50 @@ export default function App() {
               <span>Tareas</span>
             </button>
 
-            <button
-              onClick={() => setActiveTab('entries')}
-              className={`w-full flex items-center space-x-3 px-3 py-2 rounded-lg text-sm font-medium transition-colors cursor-pointer ${
-                activeTab === 'entries'
-                  ? 'bg-emerald-50 text-emerald-900'
-                  : 'text-slate-600 hover:bg-slate-50'
-              }`}
-            >
-              <FileText
-                className={`w-4.5 h-4.5 ${
-                  activeTab === 'entries'
-                    ? 'text-emerald-600'
-                    : 'text-slate-400'
-                }`}
-              />
-              <span>Historial de Horas</span>
-            </button>
+            <div className="my-3 border-t border-slate-200" role="separator" />
 
             <button
-              onClick={() => setActiveTab('calendar')}
-              className={`w-full flex items-center space-x-3 px-3 py-2 rounded-lg text-sm font-medium transition-colors relative cursor-pointer ${
-                activeTab === 'calendar'
-                  ? 'bg-emerald-50 text-emerald-900'
+              type="button"
+              data-testid="nav-settings"
+              onClick={() => setActiveTab('settings')}
+              className={`w-full flex items-center space-x-3 px-3 py-2 rounded-lg text-sm font-medium transition-colors cursor-pointer ${
+                activeTab === 'settings'
+                  ? 'bg-emerald-50 text-emerald-900 font-semibold'
                   : 'text-slate-600 hover:bg-slate-50'
               }`}
             >
-              <Calendar
+              <Settings
                 className={`w-4.5 h-4.5 ${
-                  activeTab === 'calendar'
-                    ? 'text-emerald-600'
-                    : 'text-slate-400'
+                  activeTab === 'settings' ? 'text-emerald-600' : 'text-slate-400'
                 }`}
               />
-              <span>Google Calendar</span>
-              {pendingSuggestionsCount > 0 && (
-                <span className="ml-auto font-mono tabular-nums text-xs font-bold text-amber-700">
-                  {pendingSuggestionsCount}
+              <span>Configuración</span>
+              {activeUser.role === 'Admin' && (store.periods.data?.pendingCount || 0) > 0 && (
+                <span className="ml-auto rounded-full bg-amber-400 text-slate-950 px-1.5 text-xs font-bold">
+                  {store.periods.data?.pendingCount}
+                  <span className="sr-only"> solicitudes de apertura pendientes</span>
                 </span>
               )}
             </button>
 
             {activeUser.role === 'Admin' && (
-              <>
-                <div className="pt-4 pb-1">
-                  <p className="text-[11px] font-semibold text-slate-400 px-3">
-                    Administración
-                  </p>
-                </div>
-
-                <button
-                  onClick={() => setActiveTab('reports')}
-                  className={`w-full flex items-center space-x-3 px-3 py-2 rounded-lg text-sm font-medium transition-colors cursor-pointer ${
-                    activeTab === 'reports'
-                      ? 'bg-emerald-50 text-emerald-900'
-                      : 'text-slate-600 hover:bg-slate-50'
+              <button
+                type="button"
+                data-testid="nav-reports"
+                onClick={() => setActiveTab('reports')}
+                className={`w-full flex items-center space-x-3 px-3 py-2 rounded-lg text-sm font-medium transition-colors cursor-pointer ${
+                  activeTab === 'reports'
+                    ? 'bg-emerald-50 text-emerald-900 font-semibold'
+                    : 'text-slate-600 hover:bg-slate-50'
+                }`}
+              >
+                <TrendingUp
+                  className={`w-4.5 h-4.5 ${
+                    activeTab === 'reports' ? 'text-emerald-600' : 'text-slate-400'
                   }`}
-                >
-                  <TrendingUp
-                    className={`w-4.5 h-4.5 ${
-                      activeTab === 'reports'
-                        ? 'text-emerald-600'
-                        : 'text-slate-400'
-                    }`}
-                  />
-                  <span>Reportes</span>
-                </button>
-
-                <button
-                  onClick={() => setActiveTab('settings')}
-                  className={`w-full flex items-center space-x-3 px-3 py-2 rounded-lg text-sm font-medium transition-colors cursor-pointer ${
-                    activeTab === 'settings'
-                      ? 'bg-emerald-50 text-emerald-900'
-                      : 'text-slate-600 hover:bg-slate-50'
-                  }`}
-                >
-                  <Settings
-                    className={`w-4.5 h-4.5 ${
-                      activeTab === 'settings'
-                        ? 'text-emerald-600'
-                        : 'text-slate-400'
-                    }`}
-                  />
-                  <span>Configuración</span>
-                </button>
-              </>
+                />
+                <span>Reportes del equipo</span>
+              </button>
             )}
           </div>
 
@@ -1686,276 +1902,622 @@ export default function App() {
         </aside>
 
         {/* MAIN DISPLAY CONTENT AREA */}
-        <main className="flex-1 p-4 sm:p-6 lg:p-8 overflow-y-auto max-w-7xl mx-auto w-full pb-20 md:pb-8">
+        <main className="tt-main flex-1 p-4 sm:p-6 lg:p-8 overflow-y-auto max-w-7xl mx-auto w-full pb-20 md:pb-8">
+          {calendarNotice && (
+            <div
+              role="status"
+              className={`rounded-xl border px-4 py-3 text-xs font-medium flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 ${
+                calendarNotice.type === 'error'
+                  ? 'bg-red-50 border-red-200 text-red-800'
+                  : calendarNotice.type === 'success'
+                  ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                  : 'bg-slate-50 border-slate-200 text-slate-700'
+              }`}
+            >
+              <span>{calendarNotice.text}</span>
+              {calendarNotice.needsGoogleAuth && (
+                <button
+                  type="button"
+                  onClick={connectGoogleCalendar}
+                  disabled={isLoggingIn}
+                  className="bg-slate-900 hover:bg-slate-800 text-white px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer self-start sm:self-auto"
+                >
+                  Conectar Google Calendar
+                </button>
+              )}
+            </div>
+          )}
+
           {/* TAB 1: MI SEMANA */}
-          {activeTab === 'week' && (
-            <div className="space-y-6">
-              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between pb-3 border-b border-slate-200 gap-3">
-                <div>
-                  <h1 className="text-2xl font-bold tracking-tight text-slate-900">
-                    ¡Hola, {activeUser.name}!
-                  </h1>
-                  <p className="text-xs text-slate-500">
-                    Resumen de tu semana · Zona Horaria: América/Bogotá
-                  </p>
-                </div>
-                <div className="flex items-center space-x-3">
-                  <button
-                    onClick={() => openNewEntryModal()}
-                    className="bg-slate-900 hover:bg-slate-800 text-white px-4 py-2 rounded-lg text-xs font-semibold flex items-center gap-1.5 shadow-sm transition-colors cursor-pointer whitespace-nowrap"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    Registrar tiempo manual
-                  </button>
-                </div>
-              </div>
+          {activeTab === 'week' && (() => {
+            const todayIso = getBogotaDateString(0);
+            const currentMonday = mondayOfWeek(todayIso);
+            const isCurrentWeek = selectedWeek === currentMonday;
+            const myEntries = entries.filter((e) => e.userId === activeUser.id);
+            const weekDays = buildWeekDays({
+              weekStart: selectedWeek,
+              today: todayIso,
+              events: calendarEvents,
+              entries: myEntries,
+              picks: calendarPicks,
+              lockDays: settings.lockDays,
+              isAdmin: activeUser.role === 'Admin',
+              unlocks: store.periods.unlocks,
+            });
+            const weekRegisteredMinutes = weekDays.reduce((s, d) => s + d.registeredMinutes, 0);
+            const weekRegisteredHours = weekRegisteredMinutes / 60;
+            const weekPercent = weeklyGoal > 0 ? Math.min(100, (weekRegisteredHours / weeklyGoal) * 100) : 0;
+            const weekScope = 'Semana del ' + formatRange(selectedWeek, shiftDate(selectedWeek, 6));
+            const weekAllEvents = weekDays.flatMap((d) =>
+              d.items.filter((it): it is Extract<typeof it, { kind: 'event' }> => it.kind === 'event').map((it) => it.event)
+            );
+            const primaryAction = getPrimaryActionState(weekDays, isCalendarConnected);
+            const dayShorts = ['Lun', 'Mar', 'Mié', 'Jue', 'Vie', 'Sáb', 'Dom'];
 
-              {/* Weekly Progress Bar Grid */}
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-                <div className="bg-white rounded-xl p-5 border border-slate-200 flex flex-col justify-between">
-                  <div>
-                    <span className="text-xs font-semibold text-slate-500">
-                      Total esta semana
+            const scrollToFirstPending = () => {
+              const first = document.querySelector<HTMLElement>('[data-testid="calendar-event"][data-status="Por revisar"]');
+              first?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            };
+
+            return (
+              <div className="space-y-3" data-testid="mi-semana">
+                <div className="tt-wk-head">
+                  <div className="tt-wk-title">
+                    <h1>Mi semana</h1>
+                    <span className="tt-wk-range" data-testid="week-range">
+                      {formatRange(selectedWeek, shiftDate(selectedWeek, 6))}
                     </span>
-                    <h3 className="text-3xl font-mono tabular-nums font-bold text-slate-900 mt-1">
-                      {(myWeekTotal / 60).toFixed(1)} h
-                    </h3>
                   </div>
-                  <div className="mt-4 pt-3 border-t border-slate-100 text-xs text-slate-500 flex justify-between">
-                    <span>Meta: 40h semanales</span>
-                    <span className="font-semibold text-emerald-700 font-mono tabular-nums">
-                      {Math.round((myWeekTotal / 2400) * 100)}%
-                    </span>
+                  <div className="tt-wk-nav">
+                    <button
+                      type="button"
+                      aria-label="Semana anterior"
+                      onClick={() => setSelectedWeek(shiftDate(selectedWeek, -7))}
+                      className="tt-btn tt-btn-secondary tt-btn-sm"
+                    >
+                      <ChevronLeft className="w-4 h-4" />
+                    </button>
+                    <button
+                      type="button"
+                      aria-label="Semana siguiente"
+                      onClick={() => setSelectedWeek(shiftDate(selectedWeek, 7))}
+                      className="tt-btn tt-btn-secondary tt-btn-sm"
+                    >
+                      <ChevronRight className="w-4 h-4" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedWeek(currentMonday)}
+                      className="tt-btn tt-btn-secondary tt-btn-sm"
+                    >
+                      {isCurrentWeek ? 'Esta semana' : 'Volver a esta semana'}
+                    </button>
                   </div>
-                </div>
-
-                <div className="bg-white rounded-xl p-5 border border-slate-200 md:col-span-2">
-                  <span className="text-xs font-semibold text-slate-500">
-                    Horas diarias
-                  </span>
-                  <div className="grid grid-cols-7 gap-2 mt-4 text-center">
-                    {Object.values(myWeekDays).map((day) => {
-                      const hours = day.loggedMinutes / 60;
-                      const isToday = day.date === getBogotaDateString(0);
-                      return (
-                        <div key={day.date} className="flex flex-col items-center">
-                          <span
-                            className={`text-xs font-semibold leading-none ${
-                              isToday ? 'text-emerald-700' : 'text-slate-500'
-                            }`}
-                          >
-                            {day.dayName}
-                          </span>
-                          <span className="text-[11px] font-mono tabular-nums text-slate-400 mt-0.5">
-                            {day.date.split('-')[2]}
-                          </span>
-
-                          <div className="w-3.5 h-20 bg-slate-100 rounded-full mt-2 relative overflow-hidden">
-                            <div
-                              className={`absolute bottom-0 left-0 right-0 rounded-full transition-all duration-300 ${
-                                isToday ? 'bg-emerald-600' : 'bg-slate-400'
-                              }`}
-                              style={{
-                                height: `${Math.min(
-                                  100,
-                                  (day.loggedMinutes / 480) * 100
-                                )}%`,
-                              }}
-                            ></div>
-                          </div>
-
-                          <span className="text-xs font-mono tabular-nums font-semibold text-slate-700 mt-1.5">
-                            {hours > 0 ? hours.toFixed(1) : '-'}
-                          </span>
-                        </div>
-                      );
-                    })}
+                  <span className="tt-spacer" />
+                  <div className="tt-wk-view" role="tablist" aria-label="Vista de Mi semana" data-testid="week-view-toggle">
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={weekView === 'list'}
+                      onClick={() => setWeekView('list')}
+                      className={weekView === 'list' ? 'on' : undefined}
+                    >
+                      Lista
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={weekView === 'timesheet'}
+                      onClick={() => setWeekView('timesheet')}
+                      className={weekView === 'timesheet' ? 'on' : undefined}
+                    >
+                      Hoja de horas
+                    </button>
                   </div>
-                </div>
-              </div>
-
-              {/* Calendar Connection / Suggestions Banner */}
-              {!accessToken && isCalendarConnected && (
-                <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-                  <div className="flex items-start gap-3">
-                    <span className="bg-slate-100 p-2 rounded-lg text-slate-700 shrink-0">
-                      <Calendar className="w-5 h-5" />
-                    </span>
-                    <div>
-                      <h4 className="text-sm font-semibold text-slate-900">
-                        Conecta tu Google Calendar para sincronizar eventos
-                      </h4>
-                      <p className="text-xs text-slate-500 mt-0.5">
-                        Autoriza tu sesión actual para leer los eventos de tu calendario y generar sugerencias de tiempo.
-                      </p>
-                    </div>
-                  </div>
-                  <button
-                    onClick={handleSyncNow}
-                    disabled={isLoggingIn || isSyncing}
-                    className="bg-emerald-600 hover:bg-emerald-700 text-white px-4 py-2 rounded-lg text-xs font-semibold whitespace-nowrap self-start sm:self-center transition-colors cursor-pointer"
-                  >
-                    {isLoggingIn || isSyncing
-                      ? 'Conectando...'
-                      : 'Conectar y sincronizar'}
-                  </button>
-                </div>
-              )}
-
-              {isCalendarConnected && pendingSuggestionsCount > 0 && (
-                <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-                  <div className="flex items-start gap-3">
-                    <span className="bg-emerald-100 p-2 rounded-lg text-emerald-800 shrink-0">
-                      <Calendar className="w-5 h-5" />
-                    </span>
-                    <div>
-                      <h4 className="text-sm font-semibold text-emerald-950">
-                        Sugerencias de Google Calendar disponibles
-                      </h4>
-                      <p className="text-xs text-emerald-800 mt-0.5">
-                        Tienes {pendingSuggestionsCount} evento(s) que coinciden
-                        con tus proyectos y tareas listos para confirmar en un clic.
-                      </p>
-                    </div>
-                  </div>
-                  <button
-                    onClick={() => setActiveTab('calendar')}
-                    className="bg-emerald-600 hover:bg-emerald-700 text-white px-3.5 py-2 rounded-lg text-xs font-semibold whitespace-nowrap self-start sm:self-center transition-colors cursor-pointer"
-                  >
-                    Ver sugerencias
-                  </button>
-                </div>
-              )}
-
-              {/* Measurable Tasks */}
-              <div className="space-y-3">
-                <div className="flex items-center justify-between">
-                  <h3 className="text-base font-bold text-slate-900">
-                    Tareas listas para medir
-                  </h3>
-                  <button
-                    onClick={() => setActiveTab('tasks')}
-                    className="text-xs font-semibold text-emerald-700 hover:underline cursor-pointer"
-                  >
-                    Ver todas las tareas
-                  </button>
                 </div>
 
                 {(() => {
-                  const myPending = tasks.filter(
-                    (t) =>
-                      t.assignedTo === activeUser.id && t.status !== 'Done'
+                  const weekEndDate = weekDays[weekDays.length - 1]?.date || selectedWeek;
+                  const allWeekLocked = activeUser.role !== 'Admin' && settings.lockDays > 0 && weekDays.every((d) => d.locked);
+                  const weekPendingReq = (store.periods.data?.requests || []).find(
+                    (r) =>
+                      r.userId === activeUser.id &&
+                      r.status === 'pending' &&
+                      r.startDate <= weekEndDate &&
+                      r.endDate >= selectedWeek
                   );
-                  const weekVisibleTasks =
-                    myPending.length > 0
-                      ? myPending.slice(0, 6)
-                      : tasks.filter((t) => t.status !== 'Done').slice(0, 6);
-
+                  const weekActiveUnlock = (store.periods.unlocks || []).find(
+                    (u) =>
+                      u.expiresAt &&
+                      u.expiresAt > store.periods.now &&
+                      u.startDate <= weekEndDate &&
+                      u.endDate >= selectedWeek
+                  );
+                  if (allWeekLocked) {
+                    return (
+                      <div className="tt-banner err" data-testid="closed-week-banner" role="status">
+                        <Lock className="w-4 h-4 shrink-0" />
+                        <p>
+                          {weekPendingReq ? (
+                            <>
+                              <b>Apertura pedida</b> · Pendiente de aprobación del Admin ({formatRange(weekPendingReq.startDate, weekPendingReq.endDate)}).
+                            </>
+                          ) : (
+                            <>
+                              <b>Semana cerrada.</b> Del {formatRange(selectedWeek, weekEndDate)} ya no se pueden cambiar las horas. Si falta algo, pide que te la abran.
+                            </>
+                          )}
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => setUnlockDialog({ date: selectedWeek })}
+                          className="px-3 py-1.5 rounded-lg border border-current text-xs font-semibold cursor-pointer bg-transparent shrink-0"
+                        >
+                          {weekPendingReq ? 'Ver solicitud' : 'Pedir apertura'}
+                        </button>
+                      </div>
+                    );
+                  }
+                  if (weekActiveUnlock && activeUser.role !== 'Admin') {
+                    return (
+                      <div className="tt-banner ok" data-testid="active-unlock-banner" role="status">
+                        <p>
+                          <b>Abierto hasta {formatExpiry(new Date(weekActiveUnlock.expiresAt).toISOString())}</b> por el Admin ({formatRange(weekActiveUnlock.startDate, weekActiveUnlock.endDate)}).
+                        </p>
+                      </div>
+                    );
+                  }
                   return (
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                      {weekVisibleTasks.map((task) => {
-                        const proj = projects.find(
-                          (p) => p.id === task.projectId
-                        );
-                        const isTimerRunningOnThis = timer.taskId === task.id;
-
-                        return (
-                          <div
-                            key={task.id}
-                            className="bg-white rounded-xl border border-slate-200 p-4 flex flex-col justify-between gap-3"
-                          >
-                            <div>
-                              <div className="flex items-center justify-between mb-1 text-xs text-slate-500">
-                                <span>
-                                  {proj?.name || 'Proyecto'} ·{' '}
-                                  {proj?.client || 'Cliente'}
-                                </span>
-                                <span className="font-mono tabular-nums">
-                                  Est: {task.estimatedHours}h
-                                </span>
-                              </div>
-                              <h4 className="text-sm font-semibold text-slate-900">
-                                {task.name}
-                              </h4>
-                              {task.description && (
-                                <p className="text-xs text-slate-500 mt-1 line-clamp-2">
-                                  {task.description}
-                                </p>
-                              )}
-                            </div>
-
-                            <div className="pt-2 border-t border-slate-100 flex items-center justify-between">
-                              <span className="text-xs text-slate-400">
-                                {task.dueDate
-                                  ? `Vence: ${formatSpanishDate(task.dueDate)}`
-                                  : 'Sin fecha límite'}
-                              </span>
-
-                              <div>
-                                {isTimerRunningOnThis ? (
-                                  <button
-                                    onClick={() => setShowStopTimerModal(true)}
-                                    className="bg-red-50 text-red-700 hover:bg-red-100 border border-red-200 px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer"
-                                  >
-                                    <Square className="w-3 h-3 fill-current" />
-                                    Detener ({formatTime(elapsedSeconds)})
-                                  </button>
-                                ) : (
-                                  <button
-                                    onClick={() => startTimer(task.id)}
-                                    disabled={!!timer.taskId}
-                                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 border transition-colors cursor-pointer ${
-                                      timer.taskId
-                                        ? 'bg-slate-50 text-slate-400 border-slate-200 cursor-not-allowed opacity-60'
-                                        : 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
-                                    }`}
-                                  >
-                                    <Play className="w-3 h-3 fill-current" />
-                                    Iniciar
-                                  </button>
-                                )}
-                              </div>
-                            </div>
-                          </div>
-                        );
-                      })}
-
-                      {weekVisibleTasks.length === 0 && (
-                        <div className="bg-white rounded-xl p-8 text-center border border-dashed border-slate-300 md:col-span-2 space-y-2">
-                          <p className="text-sm font-medium text-slate-700">
-                            No hay tareas activas todavía.
-                          </p>
-                          <p className="text-xs text-slate-500">
-                            Extrae tareas desde tu Google Calendar o importa proyectos desde Google Sheets para empezar a medir tu tiempo.
-                          </p>
-                          <div className="pt-2 flex flex-wrap justify-center gap-2">
-                            <button
-                              onClick={() => openCalendarExtractModal()}
-                              className="bg-emerald-600 hover:bg-emerald-700 text-white px-4 py-2 rounded-lg text-xs font-semibold cursor-pointer inline-flex items-center gap-1.5"
-                            >
-                              <CalendarPlus className="w-3.5 h-3.5" />
-                              Extraer tareas de Calendar
-                            </button>
-                            {activeUser.role === 'Admin' && (
-                              <button
-                                onClick={() => setActiveTab('projects')}
-                                className="bg-slate-900 hover:bg-slate-800 text-white px-4 py-2 rounded-lg text-xs font-semibold cursor-pointer"
-                              >
-                                Ir a Proyectos
-                              </button>
-                            )}
-                          </div>
-                        </div>
-                      )}
-                    </div>
+                    <PeriodBanner
+                      periods={store.periods}
+                      lockDays={settings.lockDays}
+                      isAdmin={activeUser.role === 'Admin'}
+                      onRequest={(date) => setUnlockDialog({ date })}
+                      onAdmin={() => {
+                        setSettingsSection('team');
+                        setActiveTab('settings');
+                      }}
+                    />
                   );
                 })()}
+
+                {(() => {
+                  const userHasEntries = entries.some((e) => e.userId === activeUser.id);
+                  const firstName = (activeUser.name || '').split(' ')[0] || 'hola';
+                  const pendingWeekCount = weekDays.reduce((s, d) => s + d.pendingCount, 0);
+                  if (!isCalendarConnected && !skippedCalOnboarding && !userHasEntries) {
+                    return (
+                      <section className="tt-onb" data-testid="first-time-step1">
+                        <div className="tt-onb-steps" aria-label="Pasos iniciales">
+                          <span className="tt-onb-step on"><i>1</i> Conectar</span>
+                          <span aria-hidden="true">·</span>
+                          <span className="tt-onb-step"><i>2</i> Revisa</span>
+                          <span aria-hidden="true">·</span>
+                          <span className="tt-onb-step"><i>3</i> Confirma</span>
+                        </div>
+                        <h2>Hola, {firstName}. Convierte tu calendario en horas registradas en 2 clics.</h2>
+                        <p>
+                          Conecta tu Google Calendar para traer tus reuniones a Mi semana. TimeTrack sugiere el proyecto y tú solo revisas y confirmas.
+                        </p>
+                        <div className="tt-onb-actions">
+                          <button
+                            type="button"
+                            onClick={connectGoogleCalendar}
+                            className="tt-btn tt-btn-primary"
+                          >
+                            <Calendar className="w-4 h-4" />
+                            Conectar Google Calendar
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSkippedCalOnboarding(true);
+                              try { localStorage.setItem('tt_skip_cal_onb', '1'); } catch {}
+                            }}
+                            className="tt-btn tt-btn-ghost"
+                          >
+                            Prefiero registrar mis horas a mano
+                          </button>
+                        </div>
+                      </section>
+                    );
+                  }
+                  if (isCalendarConnected && !userHasEntries && pendingWeekCount > 0) {
+                    return (
+                      <section className="tt-onb" data-testid="first-time-step2">
+                        <div className="tt-onb-steps" aria-label="Pasos iniciales">
+                          <span className="tt-onb-step done"><i>✓</i> Conectar</span>
+                          <span aria-hidden="true">·</span>
+                          <span className="tt-onb-step on"><i>2</i> Revisa</span>
+                          <span aria-hidden="true">·</span>
+                          <span className="tt-onb-step"><i>3</i> Confirma</span>
+                        </div>
+                        <p>
+                          <strong className="text-slate-900">Encontramos {pendingWeekCount} {pendingWeekCount === 1 ? 'evento' : 'eventos'} esta semana.</strong>{' '}
+                          Revisa los marcados en amarillo y haz clic en Confirmar lo sugerido.
+                        </p>
+                      </section>
+                    );
+                  }
+                  if (firstConfirmBanner) {
+                    return (
+                      <div className="tt-banner ok" data-testid="first-time-step3" role="status">
+                        <Check className="w-4 h-4 shrink-0" />
+                        <p>
+                          <b>Listo.</b> Así será cada día: abres TimeTrack, revisas y confirmas, 2 clics.
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => setFirstConfirmBanner(false)}
+                          className="px-2.5 py-1 rounded-lg border border-current text-xs font-semibold cursor-pointer bg-transparent shrink-0"
+                        >
+                          Entendido
+                        </button>
+                      </div>
+                    );
+                  }
+                  return null;
+                })()}
+
+                <section className="tt-wk-summary" data-testid="week-summary">
+                  <div className="tt-wk-tot">
+                    <span className="k">Registrado esta semana</span>
+                    <span className="v">
+                      {formatHoursEs(weekRegisteredHours)} h <small>de {formatHoursEs(weeklyGoal)} h</small>
+                    </span>
+                    <span className="k">
+                      {weekRegisteredHours >= weeklyGoal
+                        ? 'Meta cumplida'
+                        : 'Faltan ' + formatHoursEs(weeklyGoal - weekRegisteredHours) + ' h'}
+                    </span>
+                  </div>
+
+                  <div className="tt-wk-mid">
+                    <div
+                      className="tt-wk-bar"
+                      role="progressbar"
+                      aria-label="Progreso semanal"
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-valuenow={Math.round(weekPercent)}
+                    >
+                      <i style={{ width: weekPercent + '%' }} />
+                    </div>
+                    <div className="tt-wk-days7">
+                      {weekDays.map((d, idx) => (
+                        <div key={d.date} className={d.isToday ? 'today' : undefined}>
+                          <span>{dayShorts[idx]} {Number(d.date.slice(8, 10))}</span>
+                          <b>{d.registeredMinutes > 0 ? formatHoursEs(d.registeredMinutes / 60) : '–'}</b>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+
+                  {weekView === 'list' && (
+                    <div className="tt-wk-cta" data-testid="week-primary-cta">
+                      {primaryAction.mode === 'confirm' && (
+                        <>
+                          <button
+                            type="button"
+                            data-testid="confirm-week"
+                            disabled={calendarBatchBusy}
+                            onClick={() => void runCalendarBatch(weekAllEvents, weekScope, weekScope)}
+                            className="tt-btn tt-btn-primary"
+                          >
+                            Confirmar lo sugerido ({primaryAction.batchReadyCount})
+                          </button>
+                          <span className="tt-wk-cta-sub">Verás la lista antes de guardar</span>
+                        </>
+                      )}
+                      {primaryAction.mode === 'review' && (
+                        <>
+                          <button
+                            type="button"
+                            data-testid="review-pending-cta"
+                            onClick={scrollToFirstPending}
+                            className="tt-btn tt-btn-secondary"
+                          >
+                            Revisar pendientes ({primaryAction.pendingCount})
+                          </button>
+                          <span className="tt-wk-cta-sub">Requieren tu decisión</span>
+                        </>
+                      )}
+                      {primaryAction.mode === 'done' && (
+                        <span className="tt-wk-done" data-testid="week-all-done">
+                          <Check className="w-4 h-4" />
+                          Semana al día
+                        </span>
+                      )}
+                      {primaryAction.mode === 'connect' && (
+                        <button
+                          type="button"
+                          onClick={calendarNotice?.needsGoogleAuth ? connectGoogleCalendar : () => void handleSyncNow()}
+                          disabled={isLoggingIn || isSyncing}
+                          className="tt-btn tt-btn-primary"
+                        >
+                          {isSyncing ? 'Sincronizando…' : 'Conectar Google Calendar'}
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </section>
+
+                {(calendarBatchSummary || batchUndo) && weekView === 'list' && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 bg-surface border border-border rounded-lg px-4 py-2.5 text-xs text-text-muted">
+                    {calendarBatchSummary && (
+                      <span data-testid="calendar-batch-summary" className="font-semibold text-text">
+                        {calendarBatchSummary}
+                      </span>
+                    )}
+                    {batchUndo && (
+                      <div className="flex items-center gap-2" data-testid="calendar-batch-undo">
+                        <button
+                          type="button"
+                          disabled={undoBusy}
+                          onClick={() => void undoLastCalendarBatch()}
+                          className="tt-btn tt-btn-secondary tt-btn-sm"
+                        >
+                          Deshacer
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {weekView === 'list' && (
+                  <>
+                    <div className="tt-wk-tools">
+                      <button
+                        type="button"
+                        onClick={() => openNewEntryModal({ date: isCurrentWeek ? todayIso : selectedWeek })}
+                        className="tt-btn tt-btn-secondary"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        Agregar horas
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleSyncNow()}
+                        disabled={isSyncing || isLoggingIn}
+                        className="tt-btn tt-btn-ghost tt-btn-sm"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
+                        {isSyncing ? 'Sincronizando…' : 'Actualizar calendario'}
+                      </button>
+                      <span className="tt-spacer" />
+                      {(primaryAction.pendingCount > 0 || primaryAction.batchReadyCount > 0) && (
+                        <span className="tt-wk-tools-meta" data-testid="week-pending-summary">
+                          {primaryAction.pendingCount} por revisar · {primaryAction.batchReadyCount}{' '}
+                          {primaryAction.batchReadyCount === 1 ? 'lista para confirmar' : 'listas para confirmar'}
+                        </span>
+                      )}
+                    </div>
+
+                    <WeekList
+                      days={weekDays}
+                      projects={projects}
+                      tasks={tasks}
+                      picks={calendarPicks}
+                      isAdmin={activeUser.role === 'Admin'}
+                      batchBusy={calendarBatchBusy}
+                      showDiscarded={showDiscardedCalendar}
+                      onToggleDiscarded={() => setShowDiscardedCalendar((v) => !v)}
+                      onPickChange={(eventId, next) =>
+                        setCalendarPicks((prev) => ({ ...prev, [eventId]: next }))
+                      }
+                      onConfirmEvent={async (evt, projectId, taskId) => {
+                        const res = await confirmCalendarSuggestion(evt.id, undefined, projectId, taskId);
+                        if (!res.success && res.error) showToast('error', res.error);
+                        else showToast('success', 'Evento registrado como entrada de tiempo.');
+                      }}
+                      onDiscardEvent={async (evt) => {
+                        const res = await discardCalendarSuggestion(evt.id);
+                        if (!res.success && res.error) {
+                          showToast('error', res.error);
+                        } else {
+                          showToast('info', 'Evento descartado.', {
+                            label: 'Deshacer',
+                            onClick: async () => {
+                              const r = await restoreCalendarSuggestion(evt.id);
+                              if (!r.success && r.error) showToast('error', r.error);
+                              else showToast('success', 'Evento recuperado.');
+                            },
+                          });
+                        }
+                      }}
+                      onRestoreEvent={async (evt) => {
+                        const res = await restoreCalendarSuggestion(evt.id);
+                        if (res.success) showToast('success', 'Evento recuperado.');
+                        else if (res.error) showToast('error', res.error);
+                      }}
+                      onDecideLegacy={async (evt, action) => {
+                        const res = await decideLegacyMatch(evt.id, action, evt.possiblePrevious?.entryId);
+                        if (res.success) {
+                          showToast(
+                            'success',
+                            action === 'link'
+                              ? 'La entrada quedó vinculada a este evento.'
+                              : 'Puedes registrar este evento normalmente.'
+                          );
+                        } else if (res.error) {
+                          showToast('error', res.error);
+                        }
+                      }}
+                      onCreateTaskFromEvent={async (evt) => {
+                        await createTaskFromCalendarEvent(evt);
+                      }}
+                      onConfirmDay={async (day) => {
+                        const dayEvents = day.items
+                          .filter((it): it is Extract<typeof it, { kind: 'event' }> => it.kind === 'event')
+                          .map((it) => it.event);
+                        const dayTitle = new Date(day.date + 'T12:00:00-05:00').toLocaleDateString('es-CO', {
+                          weekday: 'long',
+                          day: 'numeric',
+                          month: 'long',
+                          timeZone: 'America/Bogota',
+                        });
+                        await runCalendarBatch(dayEvents, dayTitle, 'Solo ' + dayTitle);
+                      }}
+                      onAddHoursForDate={(date) => openNewEntryModal({ date })}
+                      onEditEntry={(entry) => openEditEntryModal(entry)}
+                      onDeleteEntry={(entry) => {
+                        setConfirmDialog({
+                          title: 'Eliminar registro',
+                          description: '¿Seguro que deseas eliminar este registro de tiempo? Esta acción no se puede deshacer.',
+                          confirmLabel: 'Eliminar',
+                          variant: 'danger',
+                          onConfirm: async () => {
+                            const res = await deleteTimeEntry(entry.id);
+                            if (res.success) showToast('success', 'Registro eliminado.');
+                            else if (res.error) showToast('error', res.error);
+                          },
+                        });
+                      }}
+                      onViewOverlapEntry={(entryId) => {
+                        const entry = entries.find((e) => e.id === entryId);
+                        if (entry) openEditEntryModal(entry);
+                        else showToast('info', 'No se encontró la entrada en el rango cargado.');
+                      }}
+                      onChangeOverlapTime={(evt, projectId, taskId) => {
+                        openNewEntryModal({
+                          date: evt.date,
+                          startTime: evt.startTime,
+                          endTime: evt.endTime,
+                          note: evt.title,
+                          calendarEventId: evt.id,
+                          projectId,
+                          taskId,
+                        });
+                      }}
+                    />
+                  </>
+                )}
+
+                {weekView === 'list' && (primaryAction.mode === 'confirm' || primaryAction.mode === 'review') && (
+                  <div className="tt-mbar" data-testid="mobile-primary-bar">
+                    <button
+                      type="button"
+                      className={'tt-btn ' + (primaryAction.mode === 'confirm' ? 'tt-btn-primary' : 'tt-btn-ghost')}
+                      disabled={calendarBatchBusy}
+                      onClick={() => {
+                        if (primaryAction.mode === 'confirm') {
+                          void runCalendarBatch(weekAllEvents, weekScope, weekScope);
+                        } else {
+                          const first = document.querySelector<HTMLElement>('.tt-wk-row.rev');
+                          first?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                        }
+                      }}
+                    >
+                      {primaryAction.mode === 'confirm'
+                        ? 'Confirmar lo sugerido (' + primaryAction.batchReadyCount + ')'
+                        : 'Revisar pendientes (' + primaryAction.pendingCount + ')'}
+                    </button>
+                  </div>
+                )}
+
+                {weekView === 'timesheet' && (
+                  <Timesheet
+                    embedded
+                    week={selectedWeek}
+                    onWeekChange={setSelectedWeek}
+                    activeUser={activeUser}
+                    users={users}
+                    projects={projects}
+                    tasks={tasks}
+                    onChanged={refreshFromServer}
+                    onEditEntry={openEditEntryModal}
+                  />
+                )}
               </div>
+            );
+          })()}
+
+          {/* SETTINGS SUB-NAV */}
+          {activeTab === 'settings' && (
+            <div className="mb-4 space-y-3" data-testid="settings-shell">
+              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between pb-3 border-b border-slate-200 gap-2">
+                <div>
+                  <h1 className="text-xl font-bold tracking-tight text-slate-900">Configuración</h1>
+                  <p className="text-xs text-slate-500">Reglas de calendario, proyectos, integraciones y preferencias.</p>
+                </div>
+              </div>
+              <div className="tt-seg" role="tablist" aria-label="Secciones de configuración">
+                {([
+                  ['rules', 'Mis reglas'],
+                  ['projects', 'Proyectos'],
+                  ['agents', 'Agentes / MCP'],
+                  ['theme', 'Preferencias'],
+                  ...(activeUser.role === 'Admin' ? ([['team', 'Equipo y cierre']] as const) : []),
+                ] as const).map(([id, label]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    role="tab"
+                    aria-selected={settingsSection === id}
+                    onClick={() => setSettingsSection(id)}
+                    className={settingsSection === id ? 'on' : undefined}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              {settingsSection === 'rules' && (
+                <div className="space-y-4">
+                  <MyCalendarRulesPanel projects={projects} tasks={tasks} />
+                </div>
+              )}
+              {settingsSection === 'theme' && (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4" data-testid="settings-preferences">
+                  <section className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
+                    <div>
+                      <h2 className="text-sm font-bold text-slate-900">Google Calendar</h2>
+                      <p className="text-xs text-slate-500 mt-0.5">
+                        {isCalendarConnected
+                          ? 'Conectado. Tus reuniones aparecen en Mi semana listas para confirmar.'
+                          : 'Conecta tu calendario para traer reuniones y convertirlas en horas con un clic.'}
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {isCalendarConnected ? (
+                        <button
+                          type="button"
+                          onClick={() => void handleSyncNow()}
+                          disabled={isSyncing}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
+                        >
+                          <RefreshCw className={'w-3.5 h-3.5 ' + (isSyncing ? 'animate-spin' : '')} />
+                          {isSyncing ? 'Actualizando…' : 'Actualizar calendario'}
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={connectGoogleCalendar}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-semibold cursor-pointer"
+                        >
+                          <Calendar className="w-3.5 h-3.5" />
+                          Conectar Google Calendar
+                        </button>
+                      )}
+                    </div>
+                  </section>
+                  <section className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
+                    <div>
+                      <h2 className="text-sm font-bold text-slate-900">Apariencia</h2>
+                      <p className="text-xs text-slate-500 mt-0.5">
+                        Elige tema claro, oscuro o automático según tu dispositivo.
+                      </p>
+                    </div>
+                    <div>
+                      <ThemeToggle />
+                    </div>
+                  </section>
+                </div>
+              )}
             </div>
           )}
 
           {/* TAB 2: PROYECTOS */}
-          {activeTab === 'projects' && (
+          {activeTab === 'settings' && settingsSection === 'projects' && (
             <div className="space-y-6">
               <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between pb-3 border-b border-slate-200 gap-3">
                 <div>
@@ -1963,7 +2525,9 @@ export default function App() {
                     Proyectos
                   </h1>
                   <p className="text-xs text-slate-500">
-                    Gestiona los proyectos y clientes de tu equipo o impórtalos desde Google Sheets.
+                    {isAdminUser
+                      ? 'Gestiona los proyectos y clientes de tu equipo o impórtalos desde Google Sheets.'
+                      : 'Tus proyectos: los que tienen tareas asignadas a ti o donde has registrado horas.'}
                   </p>
                 </div>
                 {activeUser.role === 'Admin' && (
@@ -1995,18 +2559,20 @@ export default function App() {
                 )}
               </div>
 
-              {projects.length === 0 ? (
+              {visibleProjects.length === 0 ? (
                 <div className="bg-white border border-dashed border-slate-300 rounded-xl p-10 text-center space-y-3">
                   <div className="mx-auto w-11 h-11 rounded-full bg-slate-100 text-slate-500 flex items-center justify-center">
                     <Briefcase className="w-5 h-5" />
                   </div>
                   <h3 className="text-base font-semibold text-slate-900">
-                    Aún no hay proyectos creados
+                    {isAdminUser
+                      ? 'Aún no hay proyectos creados'
+                      : 'Aún no tienes proyectos asignados ni horas registradas'}
                   </h3>
                   <p className="text-xs text-slate-500 max-w-md mx-auto">
                     {activeUser.role === 'Admin'
                       ? 'Crea tu primer proyecto manualmente o impórtalos directamente desde una hoja de Google Sheets.'
-                      : 'Tu administrador aún no ha creado proyectos.'}
+                      : 'Sincroniza tu Google Calendar o registra tiempo manualmente eligiendo un proyecto del catálogo.'}
                   </p>
                   {activeUser.role === 'Admin' && (
                     <div className="flex flex-wrap justify-center gap-2 pt-1">
@@ -2038,9 +2604,9 @@ export default function App() {
                 </div>
               ) : (
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-                  {projects.map((proj) => {
+                  {visibleProjects.map((proj) => {
                     const colorSet = getColorClasses(proj.color);
-                    const projTasks = tasks.filter(
+                    const projTasks = (isAdminUser ? tasks : visibleTasks).filter(
                       (t) => t.projectId === proj.id
                     );
                     const completedTasks = projTasks.filter(
@@ -2192,7 +2758,7 @@ export default function App() {
                 </div>
                 <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
                   <button
-                    onClick={() => openCalendarExtractModal()}
+                    onClick={() => void reviewCalendarEvents()}
                     className="bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 px-3.5 py-2 rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
                   >
                     <CalendarPlus className="w-3.5 h-3.5 text-emerald-600" />
@@ -2211,7 +2777,7 @@ export default function App() {
                         setEditingTask(null);
                         setTaskName('');
                         setTaskDesc('');
-                        setTaskEst(10);
+                        setTaskEst(null);
                         setTaskAssigned(users[0]?.id || activeUser.id);
                         setTaskProj(projects[0]?.id || '');
                         setTaskStatus('To do');
@@ -2228,36 +2794,12 @@ export default function App() {
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-                {(['To do', 'In progress', 'Done'] as const).map((status) => {
-                  const statusTasks = tasks.filter((t) => {
-                    const matchesStatus = t.status === status;
-                    const matchesAssignee =
-                      activeUser.role === 'Admin' ||
-                      t.assignedTo === activeUser.id;
-                    return matchesStatus && matchesAssignee;
-                  });
-
-                  return (
-                    <div
-                      key={status}
-                      className="bg-slate-100/80 rounded-xl p-4 border border-slate-200 flex flex-col min-h-[420px] max-h-[650px]"
-                    >
-                      <div className="flex justify-between items-center pb-3 border-b border-slate-200 mb-4 shrink-0">
-                        <span className="text-sm font-bold text-slate-800">
-                          {status === 'To do'
-                            ? 'Por hacer'
-                            : status === 'In progress'
-                            ? 'En progreso'
-                            : 'Terminadas'}
-                        </span>
-                        <span className="font-mono tabular-nums text-xs text-slate-600 font-semibold">
-                          {statusTasks.length}
-                        </span>
-                      </div>
-
-                      <div className="flex-1 overflow-y-auto space-y-3 pr-1">
-                        {statusTasks.map((task) => {
+              <KanbanBoard
+                tasks={sortedVisibleTasks}
+                canMove={canChangeTaskStatus}
+                onMove={moveTask}
+                onReorder={reorderKanbanTasks}
+                renderCard={(task) => {
                           const proj = projects.find(
                             (p) => p.id === task.projectId
                           );
@@ -2273,166 +2815,172 @@ export default function App() {
                             60;
 
                           return (
-                            <div
-                              key={task.id}
-                              className="bg-white rounded-lg p-4 border border-slate-200 flex flex-col justify-between gap-3"
-                            >
-                              <div>
-                                <div className="flex justify-between items-center mb-1 text-xs text-slate-500">
-                                  <span className="truncate max-w-[140px] font-medium">
-                                    {proj?.name || 'Proyecto'}
-                                  </span>
-                                  <span className="font-mono tabular-nums">
-                                    Est: {task.estimatedHours}h · Reg:{' '}
-                                    {taskLoggedHours.toFixed(1)}h
-                                  </span>
-                                </div>
-                                <h4 className="text-sm font-bold text-slate-900 leading-tight">
-                                  {task.name}
-                                </h4>
-                                {task.description && (
-                                  <p className="text-xs text-slate-500 mt-1 line-clamp-3">
-                                    {task.description}
-                                  </p>
-                                )}
-                              </div>
-
-                              <div className="pt-2 border-t border-slate-100 flex items-center justify-between">
-                                <div className="flex items-center space-x-1.5 overflow-hidden">
-                                  <UserAvatar
-                                    name={assignee?.name}
-                                    avatar={assignee?.avatar}
-                                    size="xs"
-                                  />
-                                  <span className="text-xs text-slate-600 truncate max-w-[110px]">
-                                    {assignee?.name.split(' ')[0] || 'Sin asignar'}
-                                  </span>
-                                </div>
-
-                                <span className="text-xs text-slate-400 shrink-0 font-mono tabular-nums">
-                                  {task.dueDate
-                                    ? task.dueDate
-                                        .split('-')
-                                        .slice(1)
-                                        .reverse()
-                                        .join('/')
-                                    : 'Sin plazo'}
-                                </span>
-                              </div>
-
-                              <div className="flex justify-between items-center gap-2 pt-1">
-                                <select
-                                  value={task.status}
-                                  onChange={(e) =>
-                                    updateTask(task.id, {
-                                      status: e.target.value as Task['status'],
-                                    })
-                                  }
-                                  className="text-xs bg-slate-50 border border-slate-200 px-2 py-1 rounded-md focus:outline-none focus:border-slate-400 cursor-pointer text-slate-700 font-medium"
-                                >
-                                  <option value="To do">Por hacer</option>
-                                  <option value="In progress">
-                                    En progreso
-                                  </option>
-                                  <option value="Done">Terminada</option>
-                                </select>
-
-                                <div>
-                                  {isTimerRunningOnThis ? (
-                                    <button
-                                      onClick={() =>
-                                        setShowStopTimerModal(true)
-                                      }
-                                      className="bg-red-50 text-red-700 border border-red-200 px-2.5 py-1 rounded-md text-xs flex items-center gap-1 font-semibold cursor-pointer"
-                                    >
-                                      <Square className="w-3 h-3 fill-current" />
-                                      Detener
-                                    </button>
-                                  ) : (
-                                    <button
-                                      onClick={() => startTimer(task.id)}
-                                      disabled={!!timer.taskId}
-                                      className={`px-2.5 py-1 rounded-md text-xs flex items-center gap-1 border font-semibold cursor-pointer ${
-                                        timer.taskId
-                                          ? 'bg-slate-50 text-slate-300 border-slate-200 cursor-not-allowed opacity-60'
-                                          : 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
-                                      }`}
-                                    >
-                                      <Play className="w-3 h-3 fill-current" />
-                                      Medir
-                                    </button>
-                                  )}
-                                </div>
-
-                                {activeUser.role === 'Admin' && (
-                                  <div className="flex gap-1 ml-auto">
-                                    <button
-                                      onClick={() => {
-                                        setEditingTask(task);
-                                        setTaskName(task.name);
-                                        setTaskDesc(task.description);
-                                        setTaskEst(task.estimatedHours);
-                                        setTaskAssigned(task.assignedTo);
-                                        setTaskProj(task.projectId);
-                                        setTaskStatus(task.status);
-                                        setTaskDueDate(task.dueDate || '');
-                                        setShowTaskModal(true);
-                                      }}
-                                      className="p-1 text-slate-400 hover:text-slate-800 cursor-pointer"
-                                      title="Editar tarea"
-                                    >
-                                      <Edit3 className="w-3.5 h-3.5" />
-                                    </button>
-                                    <button
-                                      onClick={() => {
-                                        setConfirmDialog({
-                                          title: 'Eliminar tarea',
-                                          description: `¿Seguro que deseas eliminar la tarea "${task.name}"?`,
-                                          confirmLabel: 'Eliminar tarea',
-                                          variant: 'danger',
-                                          onConfirm: () => {
-                                            deleteTask(task.id);
-                                            showToast(
-                                              'success',
-                                              'Tarea eliminada.'
-                                            );
-                                          },
-                                        });
-                                      }}
-                                      className="p-1 text-slate-400 hover:text-red-600 cursor-pointer"
-                                      title="Eliminar tarea"
-                                    >
-                                      <Trash2 className="w-3.5 h-3.5" />
-                                    </button>
-                                  </div>
-                                )}
-                              </div>
+                            <>
+                          <div>
+                            <div className={'flex justify-between items-center gap-1 mb-1 text-xs text-slate-500' + (canChangeTaskStatus(task) ? ' pr-5' : '')}>
+                              <span className="truncate max-w-[140px] font-medium">
+                                {proj?.name || 'Proyecto'}
+                              </span>
+                              <span className="font-mono tabular-nums whitespace-nowrap">
+                                {task.estimatedHours == null ? '' : 'Est: ' + task.estimatedHours + 'h · '}Reg:{' '}
+                                {(teamTaskHours ? teamTaskHours[task.id] || 0 : taskLoggedHours).toFixed(1)}h
+                              </span>
                             </div>
-                          );
-                        })}
-
-                        {statusTasks.length === 0 && (
-                          <div className="bg-white rounded-lg p-6 text-center border border-dashed border-slate-200">
-                            <p className="text-xs text-slate-400">
-                              No hay tareas en este estado
-                            </p>
+                            <h4 className="text-sm font-bold text-slate-900 leading-tight">
+                              {task.name}
+                            </h4>
+                            {task.description && (
+                              <p className="text-xs text-slate-500 mt-1 line-clamp-3">
+                                {task.description}
+                              </p>
+                            )}
                           </div>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
+
+                          <TaskProgress
+                            logged={teamTaskHours ? teamTaskHours[task.id] || 0 : taskLoggedHours}
+                            estimated={task.estimatedHours}
+                          />
+
+                          <div className="pt-2 border-t border-slate-100 flex items-center justify-between">
+                            <div className="flex items-center space-x-1.5 overflow-hidden">
+                              <UserAvatar
+                                name={assignee?.name}
+                                avatar={assignee?.avatar}
+                                size="xs"
+                              />
+                              <span className="text-xs text-slate-600 truncate max-w-[110px]">
+                                {assignee?.name.split(' ')[0] || 'Sin asignar'}
+                              </span>
+                            </div>
+
+                            {task.dueDate && (
+                              <span className="text-xs text-slate-400 shrink-0 font-mono tabular-nums">
+                                {task.dueDate
+                                  .split('-')
+                                  .slice(1)
+                                  .reverse()
+                                  .join('/')}
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="flex justify-between items-center gap-2 pt-1">
+                            <select
+                              value={task.status}
+                              disabled={!canChangeTaskStatus(task)}
+                              aria-label={'Estado de ' + task.name}
+                              title={
+                                canChangeTaskStatus(task)
+                                  ? 'Cambiar estado'
+                                  : 'No tienes permiso para cambiar el estado de esta tarea'
+                              }
+                              onChange={(e) =>
+                                moveTask(task, e.target.value as Task['status'])
+                              }
+                              className="text-xs bg-slate-50 border border-slate-200 px-2 py-1 rounded-md focus:outline-none focus:border-slate-400 cursor-pointer text-slate-700 font-medium"
+                            >
+                              <option value="To do">Por hacer</option>
+                              <option value="In progress">
+                                En progreso
+                              </option>
+                              <option value="Done">Terminada</option>
+                            </select>
+
+                            <div>
+                              {isTimerRunningOnThis ? (
+                                <button
+                                  onClick={() =>
+                                    setShowStopTimerModal(true)
+                                  }
+                                  className="bg-red-50 text-red-700 border border-red-200 px-2.5 py-1 rounded-md text-xs flex items-center gap-1 font-semibold cursor-pointer"
+                                >
+                                  <Square className="w-3 h-3 fill-current" />
+                                  Detener
+                                </button>
+                              ) : (
+                                <button
+                                  onClick={() => void handleStartTimer(task.id)}
+                                  title={timer.taskId ? 'Guardar el temporizador actual y cambiar a esta tarea' : 'Iniciar temporizador'}
+                                  className={`px-2.5 py-1 rounded-md text-xs flex items-center gap-1 border font-semibold cursor-pointer ${
+                                    'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
+                                  }`}
+                                >
+                                  <Play className="w-3 h-3 fill-current" />
+                                  {timer.taskId ? 'Cambiar aquí' : 'Medir'}
+                                </button>
+                              )}
+                            </div>
+
+                            {(activeUser.role === 'Admin' || canDeleteTask(task)) && (
+                              <div className="flex gap-1 ml-auto">
+                                {activeUser.role === 'Admin' && (
+                                <button
+                                  onClick={() => {
+                                    setEditingTask(task);
+                                    setTaskName(task.name);
+                                    setTaskDesc(task.description);
+                                    setTaskEst(task.estimatedHours);
+                                    setTaskAssigned(task.assignedTo);
+                                    setTaskProj(task.projectId);
+                                    setTaskStatus(task.status);
+                                    setTaskDueDate(task.dueDate || '');
+                                    setShowTaskModal(true);
+                                  }}
+                                  className="p-1 text-slate-400 hover:text-slate-800 cursor-pointer"
+                                  title="Editar tarea"
+                                >
+                                  <Edit3 className="w-3.5 h-3.5" />
+                                </button>
+                                )}
+                                <button
+                                  onClick={() => requestDeleteTask(task)}
+                                  className="p-1 text-slate-400 hover:text-red-600 cursor-pointer"
+                                  title="Eliminar tarea"
+                                  aria-label="Eliminar tarea"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                            </>
+                          );
+                }}
+              />
             </div>
           )}
 
-          {/* TAB 4: HISTORIAL DE HORAS */}
-          {activeTab === 'entries' && (
+
+
+          {/* TAB 6: REPORTES (ADMIN ONLY) */}
+          {activeTab === 'reports' && activeUser.role === 'Admin' && (
             <div className="space-y-6">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="tt-seg" role="tablist" aria-label="Vista de reportes del equipo">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={reportsSubTab === 'summary'}
+                    onClick={() => setReportsSubTab('summary')}
+                  >
+                    Resumen y reportes
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={reportsSubTab === 'history'}
+                    onClick={() => setReportsSubTab('history')}
+                  >
+                    Historial del equipo
+                  </button>
+                </div>
+              </div>
+              {reportsSubTab === 'history' ? (
+                <div className="space-y-6">
               <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between pb-3 border-b border-slate-200 gap-3">
                 <div>
                   <h1 className="text-2xl font-bold tracking-tight text-slate-900">
-                    Historial de Horas
+                    Historial del equipo
                   </h1>
                   <p className="text-xs text-slate-500">
                     {activeUser.role === 'Admin'
@@ -2520,9 +3068,16 @@ export default function App() {
                               <td className="px-5 py-3.5 whitespace-nowrap text-center">
                                 <div className="flex items-center justify-center space-x-2">
                                   {isLocked ? (
-                                    <span className="text-xs text-slate-400">
-                                      Bloqueado
-                                    </span>
+                                    <div className="flex flex-col items-center gap-1">
+                                      <span className="text-xs text-slate-400">Bloqueado</span>
+                                      <button
+                                        type="button"
+                                        onClick={() => setUnlockDialog({ date: entry.date })}
+                                        className="text-xs underline text-slate-600 cursor-pointer"
+                                      >
+                                        Pedir apertura al Admin
+                                      </button>
+                                    </div>
                                   ) : (
                                     <>
                                       <button
@@ -2540,8 +3095,8 @@ export default function App() {
                                               '¿Seguro que deseas eliminar este registro de horas?',
                                             confirmLabel: 'Eliminar',
                                             variant: 'danger',
-                                            onConfirm: () => {
-                                              const res = deleteTimeEntry(
+                                            onConfirm: async () => {
+                                              const res = await deleteTimeEntry(
                                                 entry.id
                                               );
                                               if (!res.success && res.error) {
@@ -2587,311 +3142,8 @@ export default function App() {
                 </div>
               </div>
             </div>
-          )}
-
-          {/* TAB 5: GOOGLE CALENDAR */}
-          {activeTab === 'calendar' && (
-            <div className="space-y-6">
-              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between pb-3 border-b border-slate-200 gap-3">
-                <div>
-                  <h1 className="text-2xl font-bold tracking-tight text-slate-900">
-                    Google Calendar
-                  </h1>
-                  <p className="text-xs text-slate-500">
-                    Los eventos de tu calendario con formato{' '}
-                    <span className="font-mono font-semibold text-slate-700">
-                      [Proyecto] Tarea
-                    </span>{' '}
-                    se sugieren automáticamente para confirmar en un clic.
-                  </p>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-3">
-                  <button
-                    onClick={handleSyncNow}
-                    disabled={isSyncing || isLoggingIn || !isCalendarConnected}
-                    className="bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white px-4 py-2 rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <RefreshCw
-                      className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin' : ''}`}
-                    />
-                    {isSyncing
-                      ? 'Sincronizando...'
-                      : accessToken
-                      ? 'Sincronizar ahora'
-                      : 'Conectar y sincronizar'}
-                  </button>
-
-                  <div className="flex items-center space-x-2 bg-white border border-slate-200 px-3 py-1.5 rounded-lg">
-                    <span className="text-xs text-slate-600 font-medium">
-                      Sync activo:
-                    </span>
-                    <button
-                      onClick={() =>
-                        setCalendarConnectedState(!isCalendarConnected)
-                      }
-                      className={`w-10 h-5 rounded-full p-0.5 transition-colors cursor-pointer ${
-                        isCalendarConnected ? 'bg-emerald-600' : 'bg-slate-300'
-                      }`}
-                    >
-                      <div
-                        className={`w-4 h-4 bg-white rounded-full shadow-sm transform transition-transform ${
-                          isCalendarConnected
-                            ? 'translate-x-5'
-                            : 'translate-x-0'
-                        }`}
-                      />
-                    </button>
-                  </div>
-                </div>
-              </div>
-
-              {isCalendarConnected ? (
-                <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-                  {/* Left Sidebar Info */}
-                  <div className="lg:col-span-1 space-y-4">
-                    <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
-                      <div>
-                        <h3 className="text-sm font-bold text-slate-900">
-                          Estado de conexión
-                        </h3>
-                        <p className="text-xs text-slate-600 mt-1">
-                          {accessToken
-                            ? 'Conectado a tu Google Calendar primario.'
-                            : 'Autoriza tu sesión actual para leer nuevos eventos de Google Calendar.'}
-                        </p>
-                        {lastCalendarSync && (
-                          <p className="text-[11px] text-slate-400 mt-1">
-                            Última sincronización:{' '}
-                            {new Date(lastCalendarSync).toLocaleString('es-CO', {
-                              timeZone: 'America/Bogota',
-                            })}
-                          </p>
-                        )}
-                      </div>
-
-                      {!accessToken && (
-                        <button
-                          type="button"
-                          onClick={handleSyncNow}
-                          disabled={isLoggingIn || isSyncing}
-                          className="gsi-material-button w-full"
-                        >
-                          <div className="gsi-material-button-state" />
-                          <div className="gsi-material-button-content-wrapper">
-                            <div className="gsi-material-button-icon">
-                              <GoogleGIcon />
-                            </div>
-                            <span className="gsi-material-button-contents">
-                              Conectar Google Calendar
-                            </span>
-                            <span style={{ display: 'none' }}>
-                              Conectar Google Calendar
-                            </span>
-                          </div>
-                        </button>
-                      )}
-
-                      <div className="border-t border-slate-100 pt-3 space-y-2 text-xs">
-                        <div className="flex justify-between">
-                          <span className="text-slate-500">
-                            Sugerencias pendientes:
-                          </span>
-                          <span className="font-bold text-amber-700 font-mono tabular-nums">
-                            {pendingSuggestionsCount}
-                          </span>
-                        </div>
-                        <div className="flex justify-between">
-                          <span className="text-slate-500">
-                            Confirmados:
-                          </span>
-                          <span className="font-bold text-emerald-700 font-mono tabular-nums">
-                            {
-                              calendarEvents.filter(
-                                (e) => e.status === 'confirmed'
-                              ).length
-                            }
-                          </span>
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Events List */}
-                  <div className="lg:col-span-2 space-y-3">
-                    <h3 className="text-base font-bold text-slate-900">
-                      Eventos del calendario (±7 días · América/Bogotá)
-                    </h3>
-
-                    {calendarEvents.length === 0 ? (
-                      <div className="bg-white border border-dashed border-slate-300 rounded-xl p-8 text-center space-y-2">
-                        <p className="text-sm font-medium text-slate-700">
-                          No hay eventos sincronizados todavía.
-                        </p>
-                        <p className="text-xs text-slate-500">
-                          Haz clic en &quot;Sincronizar ahora&quot; para traer tus eventos reales de Google Calendar.
-                        </p>
-                      </div>
-                    ) : (
-                      <div className="space-y-3">
-                        {calendarEvents.map((evt) => {
-                          const hasMatch = Boolean(
-                            evt.matchedProjectId && evt.matchedTaskId
-                          );
-                          const matchedProj = projects.find(
-                            (p) => p.id === evt.matchedProjectId
-                          );
-                          const matchedTsk = tasks.find(
-                            (t) => t.id === evt.matchedTaskId
-                          );
-
-                          return (
-                            <div
-                              key={evt.id}
-                              className={`bg-white rounded-xl border p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 ${
-                                evt.status === 'confirmed'
-                                  ? 'border-emerald-200 opacity-75'
-                                  : evt.status === 'discarded'
-                                  ? 'border-slate-100 opacity-45'
-                                  : hasMatch
-                                  ? 'border-amber-300'
-                                  : 'border-slate-200'
-                              }`}
-                            >
-                              <div className="space-y-1">
-                                <div className="flex items-center gap-2 text-xs text-slate-500">
-                                  <span
-                                    className={`font-semibold ${
-                                      evt.status === 'confirmed'
-                                        ? 'text-emerald-700'
-                                        : evt.status === 'discarded'
-                                        ? 'text-slate-400'
-                                        : hasMatch
-                                        ? 'text-amber-700'
-                                        : 'text-slate-500'
-                                    }`}
-                                  >
-                                    {evt.status === 'confirmed'
-                                      ? '✓ Registrado'
-                                      : evt.status === 'discarded'
-                                      ? 'Descartado'
-                                      : hasMatch
-                                      ? 'Sugerencia lista'
-                                      : 'Sin coincidencia'}
-                                  </span>
-                                  <span aria-hidden="true">·</span>
-                                  <span className="font-mono tabular-nums">
-                                    {evt.date} · {evt.startTime} - {evt.endTime}
-                                  </span>
-                                </div>
-
-                                <h4 className="text-sm font-bold text-slate-900">
-                                  {evt.title}
-                                </h4>
-
-                                {hasMatch && evt.status === 'pending' && (
-                                  <p className="text-xs text-slate-600">
-                                    Coincidencia:{' '}
-                                    <span className="font-semibold">
-                                      {matchedProj?.name}
-                                    </span>{' '}
-                                    / {matchedTsk?.name}
-                                  </p>
-                                )}
-                              </div>
-
-                              <div className="flex flex-wrap items-center gap-2 shrink-0 self-end sm:self-center">
-                                {evt.status === 'pending' && (
-                                  <>
-                                    {hasMatch ? (
-                                      <button
-                                        onClick={() => {
-                                          const res = confirmCalendarSuggestion(
-                                            evt.id
-                                          );
-                                          if (!res.success && res.error) {
-                                            showToast('error', res.error);
-                                          } else {
-                                            showToast(
-                                              'success',
-                                              'Evento registrado como entrada de tiempo.'
-                                            );
-                                          }
-                                        }}
-                                        className="bg-emerald-600 hover:bg-emerald-700 text-white px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer flex items-center gap-1"
-                                      >
-                                        <Check className="w-3.5 h-3.5" />
-                                        Confirmar
-                                      </button>
-                                    ) : (
-                                      <>
-                                        {!evt.matchedTaskId && (
-                                          <button
-                                            onClick={() =>
-                                              openCalendarExtractModal(evt.id)
-                                            }
-                                            className="bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer flex items-center gap-1"
-                                          >
-                                            <CalendarPlus className="w-3.5 h-3.5" />
-                                            Crear tarea
-                                          </button>
-                                        )}
-                                        <button
-                                          onClick={() =>
-                                            openNewEntryModal({
-                                              date: evt.date,
-                                              startTime: evt.startTime,
-                                              endTime: evt.endTime,
-                                              note: `Calendario: ${evt.title}`,
-                                              calendarEventId: evt.id,
-                                            })
-                                          }
-                                          className="bg-slate-100 hover:bg-slate-200 text-slate-700 px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer"
-                                        >
-                                          Asociar
-                                        </button>
-                                      </>
-                                    )}
-                                    <button
-                                      onClick={() =>
-                                        discardCalendarSuggestion(evt.id)
-                                      }
-                                      className="bg-white hover:bg-slate-50 text-slate-500 border border-slate-200 px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer"
-                                    >
-                                      Descartar
-                                    </button>
-                                  </>
-                                )}
-                              </div>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    )}
-                  </div>
-                </div>
               ) : (
-                <div className="bg-white border border-slate-200 rounded-xl p-10 text-center max-w-xl mx-auto space-y-4">
-                  <h3 className="text-base font-bold text-slate-900">
-                    Sincronización pausada
-                  </h3>
-                  <p className="text-xs text-slate-500">
-                    Has desactivado la sincronización con Google Calendar.
-                  </p>
-                  <button
-                    onClick={() => setCalendarConnectedState(true)}
-                    className="bg-slate-900 hover:bg-slate-800 text-white px-4 py-2 rounded-lg text-xs font-semibold cursor-pointer"
-                  >
-                    Reactivar sincronización
-                  </button>
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* TAB 6: REPORTES (ADMIN ONLY) */}
-          {activeTab === 'reports' && activeUser.role === 'Admin' && (
-            <div className="space-y-6">
+              <div className="space-y-6">
               <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between pb-3 border-b border-slate-200 gap-4">
                 <div>
                   <h1 className="text-2xl font-bold tracking-tight text-slate-900">
@@ -3045,7 +3297,7 @@ export default function App() {
                             (sum, e) => sum + e.durationMinutes,
                             0
                           ) / 60;
-                        const percent = Math.min(100, (hrs / 40) * 100);
+                        const percent = Math.min(100, (hrs / weeklyGoal) * 100);
 
                         return (
                           <div key={user.id} className="space-y-1">
@@ -3059,7 +3311,7 @@ export default function App() {
                             </div>
                             <div className="w-full bg-slate-100 rounded-full h-2 overflow-hidden">
                               <div
-                                className="h-full bg-slate-900 rounded-full"
+                                className="h-full bg-slate-900 rounded-full" data-chart-bar
                                 style={{ width: `${percent}%` }}
                               ></div>
                             </div>
@@ -3085,7 +3337,7 @@ export default function App() {
                           (t) => t.projectId === proj.id
                         );
                         const estHrs = projTasks.reduce(
-                          (sum, t) => sum + t.estimatedHours,
+                          (sum, t) => sum + (t.estimatedHours ?? 0),
                           0
                         );
                         const projEntries = getFilteredEntries().filter(
@@ -3109,7 +3361,7 @@ export default function App() {
                                 {proj.name}
                               </span>
                               <span className="text-slate-500 font-mono tabular-nums">
-                                Est: {estHrs}h · Real: {actHrs.toFixed(1)}h
+                                {!projTasks.some((t) => t.estimatedHours != null) ? 'Sin estimado' : 'Est: ' + estHrs + 'h'} · Real: {actHrs.toFixed(1)}h
                               </span>
                             </div>
                             <div className="w-full bg-slate-100 rounded-full h-2.5 overflow-hidden flex">
@@ -3201,11 +3453,13 @@ export default function App() {
                   </table>
                 </div>
               </div>
+              </div>
+              )}
             </div>
           )}
 
           {/* TAB 7: CONFIGURACIÓN (ADMIN ONLY) */}
-          {activeTab === 'settings' && activeUser.role === 'Admin' && (
+          {activeTab === 'settings' && settingsSection === 'team' && activeUser.role === 'Admin' && (
             <div className="space-y-6 max-w-2xl">
               <div className="pb-3 border-b border-slate-200">
                 <h1 className="text-2xl font-bold tracking-tight text-slate-900">
@@ -3215,10 +3469,12 @@ export default function App() {
                   Reglas de bloqueo de horas, restricción de dominio Google Workspace y roles del equipo.
                 </p>
               </div>
+              <AdminUnlockPanel periods={store.periods} />
 
               <form
-                onSubmit={(e) => {
+                onSubmit={async (e) => {
                   e.preventDefault();
+                  await saveSettings(settings);
                   showToast(
                     'success',
                     'Políticas actualizadas correctamente.'
@@ -3278,6 +3534,57 @@ export default function App() {
                 </div>
               </form>
 
+              <WeeklyGoalSettings
+                value={settings.weeklyGoalHours ?? 43}
+                onSaved={() => void refreshFromServer()}
+              />
+              <TaskAssignmentPanel onChanged={refreshFromServer} />
+
+              <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
+                <div className="flex items-center gap-2">
+                  <Upload className="w-4 h-4 text-slate-600" />
+                  <h3 className="text-sm font-bold text-slate-900">
+                    Importar catálogo (Clockify / CSV)
+                  </h3>
+                </div>
+                <p className="text-xs text-slate-500">
+                  Sube un CSV con columnas Cliente, Proyecto y Tarea (idempotente).
+                </p>
+                <label className="inline-flex items-center gap-2 bg-slate-900 hover:bg-slate-800 text-white px-4 py-2 rounded-lg text-xs font-semibold cursor-pointer">
+                  <Upload className="w-3.5 h-3.5" />
+                  {catalogImporting ? 'Importando…' : 'Elegir CSV / Excel'}
+                  <input
+                    type="file"
+                    accept=".csv,text/csv"
+                    className="hidden"
+                    disabled={catalogImporting}
+                    onChange={async (e) => {
+                      const file = e.target.files?.[0];
+                      if (!file) return;
+                      setCatalogImporting(true);
+                      try {
+                        const text = await file.text();
+                        const res = await importCatalogFile(text);
+                        showToast(
+                          'success',
+                          `Catálogo importado: +${res.tasksAdded ?? 0} tareas, ${res.projectsUpserted ?? 0} proyectos.`
+                        );
+                      } catch (err: unknown) {
+                        showToast(
+                          'error',
+                          err instanceof Error
+                            ? err.message
+                            : 'Error al importar catálogo.'
+                        );
+                      } finally {
+                        setCatalogImporting(false);
+                        e.target.value = '';
+                      }
+                    }}
+                  />
+                </label>
+              </div>
+
               {/* Team Directory & Roles */}
               <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
                 <div className="flex items-center gap-2">
@@ -3288,9 +3595,9 @@ export default function App() {
                 </div>
 
                 <form
-                  onSubmit={(e) => {
+                  onSubmit={async (e) => {
                     e.preventDefault();
-                    const res = addTeamMember(
+                    const res = await addTeamMember(
                       newMemberName,
                       newMemberEmail,
                       newMemberRole
@@ -3391,66 +3698,58 @@ export default function App() {
                   ))}
                 </div>
               </div>
+              <AdminPrefixRulesPanel projects={projects} tasks={tasks} />
             </div>
+          )}
+          {unlockDialog && activeUser.role !== 'Admin' && (
+            <UnlockRequestDialog
+              periods={store.periods}
+              lockDays={settings.lockDays}
+              initialDate={unlockDialog.date}
+              onClose={closeUnlockDialog}
+            />
           )}
         </main>
       </div>
 
       {/* MOBILE BOTTOM NAVIGATION BAR */}
-      <nav className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white border-t border-slate-200 px-3 py-2 flex items-center justify-around text-slate-600">
+      <nav className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white border-t border-slate-200 px-3 py-2 flex items-center justify-around text-slate-600" aria-label="Navegación móvil">
         <button
+          type="button"
           onClick={() => setActiveTab('week')}
-          className={`flex flex-col items-center space-y-0.5 ${
+          className={`flex flex-col items-center space-y-0.5 relative cursor-pointer ${
             activeTab === 'week' ? 'text-emerald-600' : 'text-slate-400'
           }`}
         >
           <Clock className="w-5 h-5" />
-          <span className="text-[10px] font-medium">Mi Semana</span>
-        </button>
-
-        <button
-          onClick={() => setActiveTab('projects')}
-          className={`flex flex-col items-center space-y-0.5 ${
-            activeTab === 'projects' ? 'text-emerald-600' : 'text-slate-400'
-          }`}
-        >
-          <Briefcase className="w-5 h-5" />
-          <span className="text-[10px] font-medium">Proyectos</span>
-        </button>
-
-        <button
-          onClick={() => setActiveTab('tasks')}
-          className={`flex flex-col items-center space-y-0.5 ${
-            activeTab === 'tasks' ? 'text-emerald-600' : 'text-slate-400'
-          }`}
-        >
-          <CheckSquare className="w-5 h-5" />
-          <span className="text-[10px] font-medium">Tareas</span>
-        </button>
-
-        <button
-          onClick={() => setActiveTab('calendar')}
-          className={`flex flex-col items-center space-y-0.5 relative ${
-            activeTab === 'calendar' ? 'text-emerald-600' : 'text-slate-400'
-          }`}
-        >
-          <Calendar className="w-5 h-5" />
-          <span className="text-[10px] font-medium">Calendario</span>
+          <span className="text-[11px] font-medium">Mi semana</span>
           {pendingSuggestionsCount > 0 && (
-            <span className="absolute -top-1 -right-1.5 bg-red-500 text-white text-[9px] px-1 rounded-full font-bold">
+            <span className="absolute -top-1 -right-2 bg-red-500 text-white text-[11px] px-1 rounded-full font-bold leading-4">
               {pendingSuggestionsCount}
             </span>
           )}
         </button>
 
         <button
+          type="button"
+          onClick={() => setActiveTab('tasks')}
+          className={`flex flex-col items-center space-y-0.5 cursor-pointer ${
+            activeTab === 'tasks' ? 'text-emerald-600' : 'text-slate-400'
+          }`}
+        >
+          <CheckSquare className="w-5 h-5" />
+          <span className="text-[11px] font-medium">Tareas</span>
+        </button>
+
+        <button
+          type="button"
           onClick={() => setIsMobileMenuOpen(!isMobileMenuOpen)}
-          className={`flex flex-col items-center space-y-0.5 ${
-            isMobileMenuOpen ? 'text-emerald-600' : 'text-slate-400'
+          className={`flex flex-col items-center space-y-0.5 cursor-pointer ${
+            isMobileMenuOpen || activeTab === 'settings' || activeTab === 'reports' ? 'text-emerald-600' : 'text-slate-400'
           }`}
         >
           <Menu className="w-5 h-5" />
-          <span className="text-[10px] font-medium">Más</span>
+          <span className="text-[11px] font-medium">Más</span>
         </button>
       </nav>
 
@@ -3465,49 +3764,47 @@ export default function App() {
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex justify-between items-center pb-3 border-b border-slate-100">
-              <span className="text-sm font-bold text-slate-900">Menú</span>
-              <button onClick={() => setIsMobileMenuOpen(false)}>
+              <span className="text-sm font-bold text-slate-900">Más</span>
+              <button type="button" onClick={() => setIsMobileMenuOpen(false)} aria-label="Cerrar menú">
                 <X className="w-5 h-5 text-slate-400" />
               </button>
             </div>
 
             <div className="space-y-1">
               <button
+                type="button"
                 onClick={() => {
-                  setActiveTab('entries');
+                  setActiveTab('settings');
                   setIsMobileMenuOpen(false);
                 }}
-                className="w-full text-left px-3 py-2 rounded-md text-sm font-medium flex items-center space-x-2 text-slate-700 hover:bg-slate-50"
+                className="w-full text-left px-3 py-2 rounded-md text-sm font-medium flex items-center space-x-2 text-slate-700 hover:bg-slate-50 cursor-pointer"
               >
-                <FileText className="w-4 h-4" />
-                <span>Historial de Horas</span>
+                <Settings className="w-4 h-4" />
+                <span>Configuración</span>
+                {activeUser.role === 'Admin' && (store.periods.data?.pendingCount || 0) > 0 && (
+                  <span className="ml-auto rounded-full bg-amber-400 text-slate-950 px-1.5 text-xs font-bold">
+                    {store.periods.data?.pendingCount}
+                  </span>
+                )}
               </button>
 
               {activeUser.role === 'Admin' && (
-                <>
-                  <button
-                    onClick={() => {
-                      setActiveTab('reports');
-                      setIsMobileMenuOpen(false);
-                    }}
-                    className="w-full text-left px-3 py-2 rounded-md text-sm font-medium flex items-center space-x-2 text-slate-700 hover:bg-slate-50"
-                  >
-                    <TrendingUp className="w-4 h-4" />
-                    <span>Reportes</span>
-                  </button>
-
-                  <button
-                    onClick={() => {
-                      setActiveTab('settings');
-                      setIsMobileMenuOpen(false);
-                    }}
-                    className="w-full text-left px-3 py-2 rounded-md text-sm font-medium flex items-center space-x-2 text-slate-700 hover:bg-slate-50"
-                  >
-                    <Settings className="w-4 h-4" />
-                    <span>Configuración</span>
-                  </button>
-                </>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveTab('reports');
+                    setIsMobileMenuOpen(false);
+                  }}
+                  className="w-full text-left px-3 py-2 rounded-md text-sm font-medium flex items-center space-x-2 text-slate-700 hover:bg-slate-50 cursor-pointer"
+                >
+                  <TrendingUp className="w-4 h-4" />
+                  <span>Reportes del equipo</span>
+                </button>
               )}
+
+              <div className="pt-2 px-3">
+                <ThemeToggle />
+              </div>
             </div>
 
             <div className="mt-auto pt-3 border-t border-slate-100 text-xs text-slate-500 space-y-2">
@@ -3516,11 +3813,12 @@ export default function App() {
                 <p className="truncate">{activeUser.email}</p>
               </div>
               <button
+                type="button"
                 onClick={handleLogout}
-                className="w-full bg-slate-100 hover:bg-slate-200 text-slate-800 py-2 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5"
+                className="w-full bg-slate-100 hover:bg-slate-200 text-slate-800 py-2 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
               >
                 <LogOut className="w-3.5 h-3.5" />
-                Cerrar sesión
+                <span>Cerrar sesión</span>
               </button>
             </div>
           </div>
@@ -3528,6 +3826,176 @@ export default function App() {
       )}
 
       {/* CONFIRMATION DIALOG MODAL */}
+      {batchPreview && (
+        <div className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4" role="dialog" aria-modal="true" aria-labelledby="batch-preview-title">
+          <div className="bg-surface rounded-xl shadow-xl max-w-2xl w-full max-h-[90vh] flex flex-col overflow-hidden border border-border" data-testid="batch-preview">
+            <div className="px-5 py-4 border-b border-border flex justify-between items-start gap-3 shrink-0">
+              <div>
+                <h2 id="batch-preview-title" className="text-base font-bold text-text">Revisa antes de registrar</h2>
+                <p className="text-xs text-text-muted mt-0.5" data-testid="batch-preview-scope">
+                  {batchPreview.scope || batchPreview.label}. Nada se guarda hasta que pulses &quot;Registrar&quot;.
+                </p>
+              </div>
+              <button type="button" aria-label="Cerrar vista previa" onClick={() => setBatchPreview(null)} className="text-text-muted hover:text-text cursor-pointer p-1">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="p-5 space-y-4 overflow-y-auto flex-1 text-xs">
+              {(() => {
+                const rows = batchPreview.result.results;
+                const will = rows.filter((r) => r.result === 'would_register');
+                const low = rows.filter((r) => r.reason === 'low_confidence');
+                const skipped = rows.filter((r) => r.result !== 'would_register' && r.reason !== 'low_confidence' && r.result !== 'already_registered');
+                const hours = Math.round(will.reduce((n, r) => n + (r.hours || 0), 0) * 100) / 100;
+                const shortDay = (date?: string) =>
+                  date
+                    ? new Date(date + 'T12:00:00-05:00').toLocaleDateString('es-CO', {
+                        weekday: 'short',
+                        day: 'numeric',
+                        timeZone: 'America/Bogota',
+                      })
+                    : '';
+                const reasonText = (r: (typeof rows)[number]) => {
+                  switch (r.reason) {
+                    case 'possible_previous':
+                      return 'Puede que ya esté registrado' + (r.possiblePrevious ? ': ' + formatHoursEs(r.possiblePrevious.hours) + ' h en ' + r.possiblePrevious.project + (r.possiblePrevious.task ? ' / ' + r.possiblePrevious.task : '') + ', ' + r.possiblePrevious.startTime + '–' + r.possiblePrevious.endTime : '');
+                    case 'overlap':
+                      return 'Se cruza con ' + (r.overlapWith ? r.overlapWith.project + (r.overlapWith.task ? ' / ' + r.overlapWith.task : '') + ', ' + r.overlapWith.startTime + '–' + r.overlapWith.endTime : 'otra entrada');
+                    case 'no_project': return 'Falta elegir el proyecto';
+                    case 'locked': return 'Día cerrado';
+                    case 'discarded': return 'Descartado';
+                    default: return r.error || 'Omitido';
+                  }
+                };
+                return (
+                  <>
+                    <div className="border border-border rounded-lg overflow-hidden">
+                      <div className="px-3.5 py-2 bg-surface-sunken border-b border-border flex items-center justify-between">
+                        <span className="font-semibold text-text" data-testid="batch-preview-count">
+                          Se registrarán {will.length} {will.length === 1 ? 'evento' : 'eventos'} · {formatHoursEs(hours)} h
+                        </span>
+                      </div>
+                      {will.length === 0 ? (
+                        <p className="px-3.5 py-3 text-text-muted">No hay eventos listos para registrar en este lote.</p>
+                      ) : (
+                        <ul className="divide-y divide-border">
+                          {will.map((r) => (
+                            <li key={r.eventId} className="px-3.5 py-2.5 flex flex-wrap items-center gap-x-3 gap-y-1" data-testid="batch-preview-register">
+                              <span className="text-text-muted num capitalize w-24 shrink-0">
+                                {shortDay(r.date)} · {r.startTime}
+                              </span>
+                              <span className="font-semibold text-text flex-1 min-w-[120px]">{r.title}</span>
+                              <span className="text-text-muted">
+                                {r.project}{r.task ? ' / ' + r.task : ' / General'}
+                              </span>
+                              <span className="font-semibold text-text num w-12 text-right">
+                                {formatHoursEs(r.hours || 0)} h
+                              </span>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
+
+                    {low.length > 0 && (
+                      <div className="border border-border rounded-lg overflow-hidden" data-testid="batch-preview-low">
+                        <div className="px-3.5 py-2 bg-surface-sunken border-b border-border flex flex-wrap items-center gap-2">
+                          <span className="font-semibold text-text">Sugerencia poco segura · {low.length}</span>
+                          <span className="text-text-muted">No se incluye, salvo que la marques</span>
+                        </div>
+                        <ul className="divide-y divide-border">
+                          {low.map((r) => (
+                            <li key={r.eventId} className="px-3.5 py-2.5 flex items-center justify-between gap-3">
+                              <div className="min-w-0">
+                                <span className="text-text-muted num capitalize mr-2">{shortDay(r.date)} · {r.startTime}</span>
+                                <span className="font-semibold text-text">{r.title}</span>
+                                <div className="text-text-muted mt-0.5">
+                                  Sugerido: {r.project}{r.task ? ' / ' + r.task : ' / General'} · {formatHoursEs(r.hours || 0)} h
+                                </div>
+                              </div>
+                              <label className="inline-flex items-center gap-1.5 font-semibold text-text cursor-pointer shrink-0">
+                                <input
+                                  type="checkbox"
+                                  aria-label={'Incluir ' + (r.title || 'evento')}
+                                  checked={Boolean(includeLowConfidence[r.eventId])}
+                                  onChange={(e) => {
+                                    const next = { ...includeLowConfidence, [r.eventId]: e.target.checked };
+                                    setIncludeLowConfidence(next);
+                                    void refreshBatchPreview(next);
+                                  }}
+                                />
+                                Incluir
+                              </label>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+
+                    {skipped.length > 0 && (
+                      <div className="border border-border rounded-lg overflow-hidden">
+                        <div className="px-3.5 py-2 bg-surface-sunken border-b border-border flex flex-wrap items-center gap-2">
+                          <span className="font-semibold text-text">Siguen por revisar · {skipped.length}</span>
+                          <span className="text-text-muted">Necesitan que decidas tú</span>
+                        </div>
+                        <ul className="divide-y divide-border">
+                          {skipped.map((r) => (
+                            <li key={r.eventId} className="px-3.5 py-2.5 flex items-center justify-between gap-3" data-testid="batch-preview-skip">
+                              <div className="min-w-0">
+                                <span className="text-text-muted num capitalize mr-2">{shortDay(r.date)} · {r.startTime}</span>
+                                <span className="font-semibold text-text">{r.title}</span>
+                                <div className="text-text-muted mt-0.5">{reasonText(r)}</div>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const id = r.eventId;
+                                  setBatchPreview(null);
+                                  setTimeout(() => {
+                                    document.getElementById('week-evt-' + id)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                                  }, 80);
+                                }}
+                                className="tt-btn tt-btn-ghost tt-btn-sm shrink-0"
+                              >
+                                Ir al evento
+                              </button>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+                  </>
+                );
+              })()}
+            </div>
+            <div className="px-5 py-3 border-t border-border bg-surface-sunken flex justify-end gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setBatchPreview(null)}
+                className="tt-btn tt-btn-secondary"
+              >
+                Cancelar
+              </button>
+              {(() => {
+                const will = batchPreview.result.results.filter((r) => r.result === 'would_register');
+                const hrs = Math.round(will.reduce((n, r) => n + (r.hours || 0), 0) * 100) / 100;
+                return (
+                  <button
+                    type="button"
+                    data-testid="batch-preview-confirm"
+                    disabled={calendarBatchBusy || will.length === 0}
+                    onClick={() => void commitCalendarBatch()}
+                    className={'tt-btn ' + (will.length > 0 ? 'tt-btn-primary' : 'tt-btn-secondary')}
+                  >
+                    Registrar {will.length} {will.length === 1 ? 'evento' : 'eventos'} ({formatHoursEs(hrs)} h)
+                  </button>
+                );
+              })()}
+            </div>
+          </div>
+        </div>
+      )}
+
       {confirmDialog && (
         <div className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4">
           <div className="bg-white rounded-xl shadow-xl max-w-md w-full overflow-hidden border border-slate-200">
@@ -3623,7 +4091,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => {
-                    stopTimer(false);
+                    void stopTimer(false);
                     setShowStopTimerModal(false);
                   }}
                   className="bg-red-50 hover:bg-red-100 border border-red-200 text-red-700 px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer"
@@ -3694,7 +4162,7 @@ export default function App() {
 
               <div>
                 <label className="block text-xs font-bold text-slate-700 mb-1">
-                  Tarea asociada
+                  Tarea asociada (opcional)
                 </label>
                 <select
                   value={formTask}
@@ -3702,7 +4170,7 @@ export default function App() {
                   className="w-full bg-slate-50 border border-slate-200 px-3 py-2 rounded-lg text-xs text-slate-700"
                   disabled={!formProject}
                 >
-                  <option value="">Selecciona una tarea...</option>
+                  <option value="">General</option>
                   {tasks
                     .filter((t) => t.projectId === formProject)
                     .map((t) => (
@@ -3953,15 +4421,19 @@ export default function App() {
               <div className="grid grid-cols-2 gap-4">
                 <div>
                   <label className="block text-xs font-bold text-slate-700 mb-1">
-                    Estimación (Horas)
+                    Estimación (Horas, opcional)
                   </label>
                   <input
                     type="number"
-                    value={taskEst}
-                    onChange={(e) => setTaskEst(parseInt(e.target.value) || 0)}
+                    value={taskEst ?? ''}
+                    onChange={(e) => {
+                      const value = parseFloat(e.target.value);
+                      setTaskEst(e.target.value === '' || !Number.isFinite(value) ? null : value);
+                    }}
+                    placeholder="Sin estimado"
                     className="w-full bg-slate-50 border border-slate-200 px-3 py-2 rounded-lg text-xs text-slate-700"
-                    min="1"
-                    required
+                    min="0"
+                    step="any"
                   />
                 </div>
                 <div>
@@ -4195,8 +4667,8 @@ export default function App() {
               <button
                 type="button"
                 disabled={sheetsPreviewProjects.length === 0}
-                onClick={() => {
-                  const res = importProjectsAndTasksFromSheet(
+                onClick={async () => {
+                  const res = await importProjectsAndTasksFromSheet(
                     sheetsPreviewProjects,
                     sheetsPreviewTasks
                   );
@@ -4350,6 +4822,7 @@ export default function App() {
                             }}
                             className="sm:col-span-4 bg-white border border-slate-200 px-2.5 py-1.5 rounded-md text-xs text-slate-700"
                           >
+                            <option value="">Selecciona un proyecto…</option>
                             {projects.map((p) => (
                               <option key={p.id} value={p.id}>
                                 {p.name}
@@ -4360,10 +4833,12 @@ export default function App() {
                             <input
                               type="number"
                               step="0.5"
-                              min="0.5"
-                              value={draft.estimatedHours}
+                              min="0"
+                              value={draft.estimatedHours ?? ''}
+                              placeholder="Sin estimado"
                               onChange={(e) => {
-                                const val = parseFloat(e.target.value) || 1;
+                                const parsed = parseFloat(e.target.value);
+                                const val = Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
                                 setCalExtractDrafts((prev) =>
                                   prev.map((item, i) =>
                                     i === idx
@@ -4398,9 +4873,16 @@ export default function App() {
                   projects.length === 0 ||
                   calExtractDrafts.filter((d) => d.selected).length === 0
                 }
-                onClick={() => {
-                  const selectedItems = calExtractDrafts
-                    .filter((d) => d.selected)
+                onClick={async () => {
+                  const selectedDrafts = calExtractDrafts.filter((d) => d.selected);
+                  if (selectedDrafts.some((d) => !d.projectId)) {
+                    showToast(
+                      'error',
+                      'Selecciona un proyecto del catálogo para cada evento marcado.'
+                    );
+                    return;
+                  }
+                  const selectedItems = selectedDrafts
                     .map((d) => ({
                       eventId: d.eventId,
                       projectId: d.projectId,
@@ -4408,8 +4890,9 @@ export default function App() {
                       estimatedHours: d.estimatedHours,
                       dueDate: d.date,
                       description: `Extraída de Google Calendar (${d.date} ${d.startTime}-${d.endTime})`,
+                      calendarTitle: calendarEvents.find((e) => e.id === d.eventId)?.title || d.taskName,
                     }));
-                  const res = extractTasksFromCalendarEvents(selectedItems);
+                  const res = await extractTasksFromCalendarEvents(selectedItems);
                   showToast(
                     'success',
                     `${res.created} tarea(s) extraída(s) de Google Calendar${
