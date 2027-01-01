@@ -893,3 +893,99 @@ html.dark .bg-emerald-700 {
     bottom: calc(128px + env(safe-area-inset-bottom, 0px));
   }
 }
+
+/* Shared action menu: portaled popover on desktop, bottom sheet on mobile. */
+.tt-menu-pop button:disabled { opacity: 0.5; cursor: not-allowed; }
+.tt-menu-pop.tt-menu-popover {
+  position: fixed;
+  right: auto;
+  top: 0;
+  left: 0;
+  z-index: 60;
+  width: max-content;
+  max-width: calc(100vw - 16px);
+  max-height: calc(100vh - 16px);
+  overflow-y: auto;
+  color: var(--text);
+  border: 1px solid var(--border);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25);
+}
+.tt-menu-pop button:focus-visible {
+  outline: 2px solid var(--accent, #059669);
+  outline-offset: -2px;
+  background: var(--surface-sunken);
+}
+.tt-menu-layer-mobile {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  align-items: flex-end;
+}
+.tt-menu-backdrop {
+  position: absolute;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.55);
+  touch-action: none;
+  overscroll-behavior: contain;
+}
+.tt-menu-pop.tt-menu-sheet {
+  position: relative;
+  top: auto;
+  right: auto;
+  left: auto;
+  width: 100%;
+  max-height: calc(100dvh - 16px - env(safe-area-inset-top, 0px));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  box-sizing: border-box;
+  border-radius: 16px 16px 0 0;
+  padding: 8px calc(12px + env(safe-area-inset-right, 0px)) calc(12px + env(safe-area-inset-bottom, 0px)) calc(12px + env(safe-area-inset-left, 0px));
+  background: var(--surface-raised);
+  color: var(--text);
+  box-shadow: 0 -8px 24px rgba(0, 0, 0, 0.3);
+  outline: none;
+}
+.tt-menu-sheet-head {
+  padding: 4px 8px 12px;
+  margin-bottom: 8px;
+  border-bottom: 1px solid var(--border);
+}
+.tt-menu-sheet-handle {
+  display: block;
+  width: 40px;
+  height: 4px;
+  margin: 0 auto 12px;
+  border-radius: 999px;
+  background: var(--border);
+}
+.tt-menu-sheet-head h2 {
+  margin: 0;
+  font-size: 16px;
+  line-height: 22px;
+  font-weight: 650;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.tt-menu-sheet-items { display: flex; flex-direction: column; gap: 4px; }
+.tt-menu-pop.tt-menu-sheet button {
+  min-height: 48px;
+  padding: 12px;
+  gap: 12px;
+  font-size: 16px;
+  line-height: 20px;
+  text-align: left;
+  white-space: normal;
+  border-radius: 8px;
+  touch-action: manipulation;
+}
+.tt-menu-pop.tt-menu-sheet svg { width: 20px; height: 20px; flex-shrink: 0; }
+.tt-menu-pop.tt-menu-sheet .tt-menu-cancel {
+  margin-top: 8px;
+  justify-content: center;
+  border: 1px solid var(--border);
+  font-weight: 600;
+}
+@media (max-width: 640px) {
+  .tt-menu .tt-menu-trigger { min-width: 44px; height: 40px; font-size: 18px; }
+}

@@ -10,6 +10,7 @@ import {
   type WeekDayGroup,
 } from '../data/weekList';
 import { ProjectSearchPicker } from './ProjectSearchPicker';
+import { ActionMenu } from './ActionMenu';
 
 function formatDayHeading(date: string): string {
   const s = new Date(date + 'T12:00:00-05:00').toLocaleDateString('es-CO', {
@@ -193,11 +194,7 @@ export function WeekList({
                     </div>
                     <div className="tt-wk-acts">
                       {canModify && (
-                        <details className="tt-menu">
-                          <summary className="tt-btn tt-btn-ghost tt-btn-sm" aria-label={'Más acciones para ' + (entry.note || tName)}>
-                            ⋯
-                          </summary>
-                          <div className="tt-menu-pop" role="menu">
+                          <ActionMenu title={(entry.note || tName)}>
                             <button type="button" role="menuitem" onClick={() => onEditEntry(entry)}>
                               <Edit3 className="w-3.5 h-3.5" />
                               Editar
@@ -206,8 +203,7 @@ export function WeekList({
                               <Trash2 className="w-3.5 h-3.5" />
                               Eliminar
                             </button>
-                          </div>
-                        </details>
+                          </ActionMenu>
                       )}
                     </div>
                   </div>
@@ -322,11 +318,7 @@ export function WeekList({
                     )}
 
                     {isConfirmed && canModifyEntry && item.linkedEntry && (
-                      <details className="tt-menu">
-                        <summary className="tt-btn tt-btn-ghost tt-btn-sm" aria-label={'Más acciones para ' + evt.title}>
-                          ⋯
-                        </summary>
-                        <div className="tt-menu-pop" role="menu">
+                        <ActionMenu title={evt.title}>
                           <button type="button" role="menuitem" onClick={() => onEditEntry(item.linkedEntry!)}>
                             <Edit3 className="w-3.5 h-3.5" />
                             Editar
@@ -335,16 +327,11 @@ export function WeekList({
                             <Trash2 className="w-3.5 h-3.5" />
                             Eliminar
                           </button>
-                        </div>
-                      </details>
+                        </ActionMenu>
                     )}
 
                     {!isConfirmed && !isRowLocked && (
-                      <details className="tt-menu">
-                        <summary className="tt-btn tt-btn-ghost tt-btn-sm" aria-label={'Más acciones para ' + evt.title}>
-                          ⋯
-                        </summary>
-                        <div className="tt-menu-pop" role="menu">
+                        <ActionMenu title={evt.title}>
                           {!isPossible && (
                             <button
                               type="button"
@@ -374,8 +361,7 @@ export function WeekList({
                             <EyeOff className="w-3.5 h-3.5" />
                             Descartar
                           </button>
-                        </div>
-                      </details>
+                        </ActionMenu>
                     )}
                   </div>
 

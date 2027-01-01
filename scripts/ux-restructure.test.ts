@@ -1,3 +1,4 @@
+import { computeMenuPosition } from '../src/data/menuPosition';
 import { clearUndoneBatchBanner, loadBatchBanner, saveBatchBanner } from '../src/data/batchUndo';
 import assert from 'node:assert/strict';
 import { buildWeekDays, getPrimaryActionState, isBatchReady, isPendingReview } from '../src/data/weekList';
@@ -178,6 +179,29 @@ test('undone batch banner stays cleared after reload and is scoped to its user',
     if (previous) Object.defineProperty(globalThis, 'localStorage', previous);
     else Reflect.deleteProperty(globalThis, 'localStorage');
   }
+});
+
+test('desktop action menu aligns right, flips upward and stays inside the viewport', () => {
+  const viewport = { width: 1280, height: 800 };
+  const menu = { width: 180, height: 120 };
+  assert.deepEqual(
+    computeMenuPosition({ top: 100, bottom: 130, left: 560, right: 600 }, menu, viewport),
+    { left: 420, top: 134, placement: 'bottom' }
+  );
+  assert.deepEqual(
+    computeMenuPosition({ top: 750, bottom: 780, left: 1240, right: 1278 }, menu, viewport),
+    { left: 1092, top: 626, placement: 'top' }
+  );
+  assert.equal(computeMenuPosition({ top: 100, bottom: 130, left: 0, right: 44 }, menu, viewport).left, 8);
+  for (const top of [0, 10, 100, 380, 780, 800]) {
+    for (const right of [0, 20, 640, 1280]) {
+      const p = computeMenuPosition({ top, bottom: top + 28, left: right - 40, right }, menu, viewport);
+      assert.ok(p.left >= 8 && p.left + menu.width <= viewport.width - 8);
+      assert.ok(p.top >= 8 && p.top + menu.height <= viewport.height - 8);
+    }
+  }
+  const short = computeMenuPosition({ top: 70, bottom: 100, left: 100, right: 140 }, { width: 180, height: 184 }, { width: 700, height: 200 });
+  assert.equal(short.top, 8);
 });
 
 console.log(passed + ' restructure tests passed.');
